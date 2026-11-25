@@ -542,6 +542,13 @@ async def http_get_no_redirect(url: str, httpx_client: httpx.AsyncClient, curl_s
     """Bulut (Render/Koyeb) Cloudflare ve Akamai (app.hb.biz) engellerini aşmak için önce curl_cffi (Chrome TLS), yoksa httpx kullanır."""
     if curl_session is not None:
         resp = await curl_session.get(url, allow_redirects=False, timeout=6.0)
+        # Eğer Cloudflare 403 dönerse Safari 17 TLS profili ile anında yedek deneme yap
+        if resp.status_code == 403 and HAS_CURL_CFFI:
+            async with CurlAsyncSession(
+                impersonate="safari17_0",
+                headers={"Accept-Language": "tr-TR,tr;q=0.9"},
+            ) as fallback_s:
+                resp = await fallback_s.get(url, allow_redirects=False, timeout=6.0)
         return resp.status_code, resp.headers, resp.text
     resp = await httpx_client.get(url, follow_redirects=False)
     return resp.status_code, resp.headers, resp.text
@@ -843,7 +850,15 @@ async def run_bot(auth_only: bool = False):
     source_channels = parse_channels(SOURCE_CHANNELS_RAW)
 
     limits = httpx.Limits(max_keepalive_connections=20, max_connections=40, keepalive_expiry=120.0)
-    curl_session = CurlAsyncSession(impersonate="chrome120", headers=HEADERS) if HAS_CURL_CFFI else None
+    # curl_cffi kendi TLS parmak iziyle birebir uyumlu User-Agent ve sec-ch-ua başlıklarını kullanmalı (Cloudflare mismatch önlemek için)
+    curl_session = (
+        CurlAsyncSession(
+            impersonate="chrome120",
+            headers={"Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"},
+        )
+        if HAS_CURL_CFFI
+        else None
+    )
     if HAS_CURL_CFFI:
         logger.info("curl_cffi (Chrome 120 TLS Impersonation) aktif - Cloudflare & Akamai korumaları aşılacak.")
 
