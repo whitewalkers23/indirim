@@ -16,8 +16,9 @@ import httpx
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
+from telethon.tl.functions.channels import EditAdminRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest
-from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
+from telethon.tl.types import ChatAdminRights, MessageEntityTextUrl, MessageEntityUrl
 
 try:
     from curl_cffi.requests import AsyncSession as CurlAsyncSession
@@ -37,6 +38,7 @@ load_dotenv()
 
 API_ID_RAW = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9291811890:AAG30rr4BAG3tzopPEP9EcaLxGKY5kwyMX4").strip()
 SOURCE_CHANNELS_RAW = os.getenv(
     "SOURCE_CHANNELS",
     "https://t.me/onual_firsat,https://t.me/onual_ekstra,https://t.me/TAZEFIRSAT",
@@ -256,6 +258,157 @@ async def resolve_target_entity(client: TelegramClient, raw_target: str):
             logger.warning("CheckChatInviteRequest uyarısı (%s), get_entity deneniyor...", exc)
 
     return await client.get_entity(s)
+
+
+def get_bot_api_chat_id(target_entity) -> str | int:
+    """Telethon Channel/Chat nesnesini Telegram Bot API chat_id (-100...) formatına çevirir."""
+    if isinstance(target_entity, (int, str)):
+        return target_entity
+    ent_id = getattr(target_entity, "id", None)
+    if ent_id is None:
+        return TARGET_CHAT_RAW
+    # Kanal veya Supergroup ise başına -100 ekle
+    if getattr(target_entity, "broadcast", False) or getattr(target_entity, "megagroup", False):
+        if not str(ent_id).startswith("-100"):
+            return int(f"-100{ent_id}")
+    return ent_id
+
+
+async def ensure_bot_is_channel_admin(client: TelegramClient, target_entity, http_client: httpx.AsyncClient):
+    """@BotFather botunu hedef kanala otomatik olarak mesaj gönderme yetkili yönetici (Admin) ekler."""
+    if not BOT_TOKEN or isinstance(target_entity, (int, str)):
+        return
+    try:
+        r = await http_client.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getMe")
+        data = r.json()
+        if not data.get("ok"):
+            return
+        bot_username = data["result"]["username"]
+        bot_entity = await client.get_entity(bot_username)
+        rights = ChatAdminRights(
+            post_messages=True,
+            edit_messages=True,
+            delete_messages=True,
+        )
+        await client(EditAdminRequest(channel=target_entity, user_id=bot_entity, admin_rights=rights, rank="Haberci"))
+        logger.info("@%s hedef kanala otomatik yönetici (Admin) olarak tanımlandı!", bot_username)
+    except Exception as exc:
+        logger.info("Bot yönetici kontrolü bilgisi: %s", exc)
+
+
+def format_notification_html(res: dict) -> str:
+    """Telegram Bot API (HTML modu) için kompakt mesaj formatı."""
+    lines: list[str] = []
+    title = html.escape(res.get("title") or "İndirim Fırsatı")
+    lines.append(f"🔥 <b>{title}</b>")
+
+    price_parts: list[str] = []
+    if res.get("fiyat"):
+        price_str = str(res["fiyat"]).strip()
+        if not price_str.upper().endswith("TL"):
+            price_str = f"{price_str} TL"
+        price_parts.append(f"🔵 <b>{html.escape(price_str)}</b>")
+
+    ph = res.get("price_history") or {}
+    if ph.get("avg"):
+        price_parts.append(f"🟢 <b>Ort: {html.escape(str(ph['avg']))}</b>")
+    if ph.get("min"):
+        price_parts.append(f"🔴 <b>En Düşük: {html.escape(str(ph['min']))}</b>")
+
+    if price_parts:
+        lines.append("  •  ".join(price_parts))
+
+    extra_parts: list[str] = []
+    if res.get("kupon"):
+        extra_parts.append(f"🎟️ <b>Kupon:</b> <code>{html.escape(str(res['kupon']))}</code>")
+    if res.get("coklu"):
+        parts = str(res["coklu"]).split("-")
+        if len(parts) == 2:
+            extra_parts.append(f"📦 <b>{html.escape(parts[0])} adetx{html.escape(parts[1])} TL</b>")
+    if extra_parts:
+        lines.append("  •  ".join(extra_parts))
+
+    if ph.get("recent"):
+        hist_str = " ← ".join(html.escape(str(x)) for x in ph["recent"]) + " TL"
+        lines.append(f"📉 <b>Geçmiş:</b> {hist_str}")
+
+    if res.get("store_url"):
+        lines.append(f"🛍️ {html.escape(res['store_url'])}")
+
+    return "\n".join(lines)
+
+
+async def send_via_bot_api(
+    http_client: httpx.AsyncClient,
+    chat_id: str | int,
+    res: dict,
+    event_message=None,
+) -> bool:
+    """Bildirim düşmesi için mesajı ve fotoğrafı @WhiteWaker_bot (BOT_TOKEN) üzerinden gönderir."""
+    if not BOT_TOKEN:
+        return False
+
+    caption_html = format_notification_html(res)
+    base_api = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+    # 1. Ürün sayfasından çekilen görsel URL'si varsa doğrudan URL ile sendPhoto çağır (çok hızlı)
+    image_url = res.get("image_url")
+    if image_url:
+        try:
+            r = await http_client.post(
+                f"{base_api}/sendPhoto",
+                json={
+                    "chat_id": chat_id,
+                    "photo": image_url,
+                    "caption": caption_html,
+                    "parse_mode": "HTML",
+                },
+                timeout=8.0,
+            )
+            if r.status_code == 200 and r.json().get("ok"):
+                return True
+        except Exception as exc:
+            logger.warning("Bot API URL sendPhoto uyarısı: %s", exc)
+
+    # 2. Kaynak Telegram mesajında fotoğraf varsa (ör. TAZEFIRSAT) RAM'e indirip Bot API ile gönder
+    if event_message and getattr(event_message, "photo", None):
+        try:
+            photo_bytes = await event_message.download_media(bytes)
+            if photo_bytes:
+                r = await http_client.post(
+                    f"{base_api}/sendPhoto",
+                    data={
+                        "chat_id": str(chat_id),
+                        "caption": caption_html,
+                        "parse_mode": "HTML",
+                    },
+                    files={"photo": ("product.jpg", photo_bytes, "image/jpeg")},
+                    timeout=10.0,
+                )
+                if r.status_code == 200 and r.json().get("ok"):
+                    return True
+        except Exception as exc:
+            logger.warning("Bot API bytes sendPhoto uyarısı: %s", exc)
+
+    # 3. Görsel yoksa veya yüklenemediyse metin mesajı olarak gönder (önizleme kapalı)
+    try:
+        r = await http_client.post(
+            f"{base_api}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": caption_html,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=8.0,
+        )
+        if r.status_code == 200 and r.json().get("ok"):
+            return True
+        logger.warning("Bot API sendMessage yanıtı: %s", r.text)
+    except Exception as exc:
+        logger.warning("Bot API sendMessage hatası: %s", exc)
+
+    return False
 
 
 def clean_store_url(raw_url: str) -> str:
@@ -730,7 +883,14 @@ async def run_bot(auth_only: bool = False):
                     return
 
                 target_entity = await resolve_target_entity(client, TARGET_CHAT_RAW)
-                logger.info("Dinlenen kanallar: %s -> Hedef Kanal: %s", source_channels, TARGET_CHAT_RAW)
+                bot_api_chat_id = get_bot_api_chat_id(target_entity)
+                await ensure_bot_is_channel_admin(client, target_entity, http_client)
+                logger.info(
+                    "Dinlenen kanallar: %s -> Hedef Kanal: %s (Bot API Chat ID: %s)",
+                    source_channels,
+                    TARGET_CHAT_RAW,
+                    bot_api_chat_id,
+                )
 
                 @client.on(events.NewMessage(chats=source_channels))
                 async def handler(event):
@@ -771,7 +931,6 @@ async def run_bot(auth_only: bool = False):
                             continue
 
                         msg_text = format_notification_message(res)
-                        # Önce kaynak Telegram mesajındaki hazır fotoğrafı kullan (0 ms), yoksa ürün sayfasındaki görseli kullan
                         media_to_send = None
                         if event.message and getattr(event.message, "photo", None):
                             media_to_send = event.message.photo
@@ -779,6 +938,17 @@ async def run_bot(auth_only: bool = False):
                             media_to_send = res["image_url"]
 
                         async def dispatch_notification():
+                            # Önce @WhiteWaker_bot (Bot API) üzerinden gönder ki kullanıcıya bildirim düşsün!
+                            sent_by_bot = await send_via_bot_api(
+                                http_client,
+                                bot_api_chat_id,
+                                res,
+                                event_message=event.message,
+                            )
+                            if sent_by_bot:
+                                return
+
+                            # Yedek: Bot kanala henüz eklenmemişse kullanıcı hesabıyla gönder
                             if media_to_send is not None:
                                 try:
                                     await client.send_file(
