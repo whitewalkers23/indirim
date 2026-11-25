@@ -302,31 +302,24 @@ def format_notification_html(res: dict) -> str:
     title = html.escape(res.get("title") or "İndirim Fırsatı")
     lines.append(f"🔥 <b>{title}</b>")
 
-    price_parts: list[str] = []
     if res.get("fiyat"):
         price_str = str(res["fiyat"]).strip()
         if not price_str.upper().endswith("TL"):
             price_str = f"{price_str} TL"
-        price_parts.append(f"🔵 <b>{html.escape(price_str)}</b>")
+        lines.append(f"🟢 <b>Fiyat: {html.escape(price_str)}</b>")
 
     ph = res.get("price_history") or {}
     if ph.get("avg"):
-        price_parts.append(f"🟢 <b>Ort: {html.escape(str(ph['avg']))}</b>")
+        lines.append(f"🔴 <b>Ortalama: {html.escape(str(ph['avg']))}</b>")
     if ph.get("min"):
-        price_parts.append(f"🔴 <b>En Düşük: {html.escape(str(ph['min']))}</b>")
+        lines.append(f"🔵 <b>En Düşük: {html.escape(str(ph['min']))}</b>")
 
-    if price_parts:
-        lines.append("  •  ".join(price_parts))
-
-    extra_parts: list[str] = []
     if res.get("kupon"):
-        extra_parts.append(f"🎟️ <b>Kupon:</b> <code>{html.escape(str(res['kupon']))}</code>")
+        lines.append(f"🎟️ <b>Kupon:</b> <code>{html.escape(str(res['kupon']))}</code>")
     if res.get("coklu"):
         parts = str(res["coklu"]).split("-")
         if len(parts) == 2:
-            extra_parts.append(f"📦 <b>{html.escape(parts[0])} adetx{html.escape(parts[1])} TL</b>")
-    if extra_parts:
-        lines.append("  •  ".join(extra_parts))
+            lines.append(f"📦 <b>Çoklu Alım: {html.escape(parts[0])} adetx{html.escape(parts[1])} TL</b>")
 
     if ph.get("recent"):
         hist_str = " ← ".join(html.escape(str(x)) for x in ph["recent"]) + " TL"
@@ -786,40 +779,29 @@ def format_notification_message(res: dict) -> str:
     title = res.get("title") or "İndirim Fırsatı"
     lines.append(f"🔥 **{title}**")
 
-    # 1. Satır: Şu anki fiyat (Mavi 🔵), Ortalama (Yeşil 🟢), En Düşük (Kırmızı 🔴) kalın punto ile
-    price_parts: list[str] = []
     if res.get("fiyat"):
         price_str = str(res["fiyat"]).strip()
         if not price_str.upper().endswith("TL"):
             price_str = f"{price_str} TL"
-        price_parts.append(f"🔵 **{price_str}**")
+        lines.append(f"🟢 **Fiyat: {price_str}**")
 
     ph = res.get("price_history") or {}
     if ph.get("avg"):
-        price_parts.append(f"🟢 **Ort: {ph['avg']}**")
+        lines.append(f"🔴 **Ortalama: {ph['avg']}**")
     if ph.get("min"):
-        price_parts.append(f"🔴 **En Düşük: {ph['min']}**")
+        lines.append(f"🔵 **En Düşük: {ph['min']}**")
 
-    if price_parts:
-        lines.append("  •  ".join(price_parts))
-
-    # Varsa Kupon ve Çoklu Alım satırı
-    extra_parts: list[str] = []
     if res.get("kupon"):
-        extra_parts.append(f"🎟️ **Kupon:** `{res['kupon']}`")
+        lines.append(f"🎟️ **Kupon:** `{res['kupon']}`")
     if res.get("coklu"):
         parts = res["coklu"].split("-")
         if len(parts) == 2:
-            extra_parts.append(f"📦 **{parts[0]} adetx{parts[1]} TL**")
-    if extra_parts:
-        lines.append("  •  ".join(extra_parts))
+            lines.append(f"📦 **Çoklu Alım: {parts[0]} adetx{parts[1]} TL**")
 
-    # 2. Satır: Kompakt fiyat geçmişi (varsa)
     if ph.get("recent"):
         hist_str = " ← ".join(ph["recent"]) + " TL"
         lines.append(f"📉 **Geçmiş:** {hist_str}")
 
-    # 3. Satır: Sadece çözülmüş temiz Mağaza Linki (kısaltma/aracı kampanya linklerini gösterme)
     if res.get("store_url"):
         lines.append(f"🛍️ {res['store_url']}")
 
