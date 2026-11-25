@@ -19,6 +19,12 @@ from telethon.errors import FloodWaitError
 from telethon.tl.functions.messages import CheckChatInviteRequest
 from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
 
+try:
+    from curl_cffi.requests import AsyncSession as CurlAsyncSession
+    HAS_CURL_CFFI = True
+except ImportError:
+    HAS_CURL_CFFI = False
+
 # Log yapılandırması
 logging.basicConfig(
     level=logging.INFO,
@@ -258,9 +264,9 @@ def clean_store_url(raw_url: str) -> str:
     parsed = urlparse(url)
     host = parsed.netloc.lower()
 
-    # 1. zxro.com/u/?redirect=1&url=... veya tr.rdrtr.com/aff_c?...&url=... veya adjust_redirect=...
+    # 1. zxro.com/u/, tr.rdrtr.com/aff_c, adj.st (adjust_fallback / adj_fallback / adjust_redirect)
     qs = parse_qs(parsed.query)
-    for redirect_param in ("url", "adjust_redirect", "ulp", "u"):
+    for redirect_param in ("url", "adjust_redirect", "adjust_fallback", "adj_fallback", "ulp", "u"):
         if redirect_param in qs and qs[redirect_param]:
             inner = unquote(qs[redirect_param][0])
             if inner.startswith("http"):
@@ -273,8 +279,14 @@ def clean_store_url(raw_url: str) -> str:
             asin = m.group(1).upper()
             return f"https://www.amazon.com.tr/dp/{asin}"
 
-    # 3. Trendyol, Teknosa, Hepsiburada vb. mağazalarda takip parametrelerini temizle
-    if any(s in host for s in ("trendyol.com", "teknosa.com", "n11.com", "boyner.com.tr", "mediamarkt.com.tr")):
+    # 3. Hepsiburada ürün sayfasıysa (?ftid=...&utm_... takip parametrelerini temizle, ancak /ara?q= ise q kalsın)
+    if "hepsiburada.com" in host:
+        if parsed.path.startswith("/ara") and "q" in qs:
+            return f"https://www.hepsiburada.com/ara?q={qs['q'][0]}"
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+
+    # 4. Trendyol, Teknosa, N11, Boyner, MediaMarkt vb. mağazalarda takip parametrelerini temizle
+    if any(s in host for s in ("trendyol.com", "teknosa.com", "n11.com", "boyner.com.tr", "mediamarkt.com.tr", "pazarama.com")):
         return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
 
     return url
@@ -373,11 +385,21 @@ def extract_message_context(msg_text: str) -> tuple[str | None, str | None]:
     return fallback_title, fallback_price
 
 
+async def http_get_no_redirect(url: str, httpx_client: httpx.AsyncClient, curl_session=None):
+    """Bulut (Render/Koyeb) Cloudflare ve Akamai (app.hb.biz) engellerini aşmak için önce curl_cffi (Chrome TLS), yoksa httpx kullanır."""
+    if curl_session is not None:
+        resp = await curl_session.get(url, allow_redirects=False, timeout=6.0)
+        return resp.status_code, resp.headers, resp.text
+    resp = await httpx_client.get(url, follow_redirects=False)
+    return resp.status_code, resp.headers, resp.text
+
+
 async def resolve_discount_link(
     url: str,
     client: httpx.AsyncClient,
     fallback_title: str | None = None,
     fallback_price: str | None = None,
+    curl_session=None,
 ) -> dict:
     t0 = time.perf_counter()
     current_url = html.unescape(url.strip())
@@ -410,7 +432,7 @@ async def resolve_discount_link(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
 
-    resp = None
+    resp_text = ""
     for _ in range(6):
         p_curr = urlparse(current_url)
         curr_host = p_curr.netloc.lower()
@@ -428,11 +450,6 @@ async def resolve_discount_link(
                 "coklu": frag_info.get("coklu"),
                 "campaign_url": frag_info.get("campaign_url"),
                 "asin": asin,
-                "amazon_cart_url": (
-                    f"https://www.amazon.com.tr/gp/aws/cart/add.html?ASIN.1={asin}&Quantity.1=1"
-                    if asin
-                    else None
-                ),
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
 
@@ -461,18 +478,13 @@ async def resolve_discount_link(
                 "coklu": frag_info.get("coklu"),
                 "campaign_url": frag_info.get("campaign_url"),
                 "asin": asin,
-                "amazon_cart_url": (
-                    f"https://www.amazon.com.tr/gp/aws/cart/add.html?ASIN.1={asin}&Quantity.1=1"
-                    if asin
-                    else None
-                ),
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
 
         fetch_url = current_url.split("#")[0]
-        resp = await client.get(fetch_url, follow_redirects=False)
-        if resp.status_code in (301, 302, 303, 307, 308):
-            loc = resp.headers.get("location")
+        status_code, headers, resp_text = await http_get_no_redirect(fetch_url, client, curl_session)
+        if status_code in (301, 302, 303, 307, 308):
+            loc = headers.get("location") or headers.get("Location")
             if not loc:
                 break
             loc_parsed = urlparse(loc)
@@ -486,14 +498,31 @@ async def resolve_discount_link(
             continue
         break
 
-    html_text = resp.text if resp else ""
+    html_text = resp_text or ""
 
+    frag_info = parse_fragment_info(fragment)
     store_url = None
     m_btn = BUTTON_HREF_RE.search(html_text)
     if m_btn:
         raw_href = m_btn.group(1) or m_btn.group(2)
         store_url = clean_store_url(raw_href)
-    elif current_url and "onual.com" not in urlparse(current_url).netloc.lower():
+
+    # Eğer onual.com sayfasında #link_h veya #link_y gibi kampanya kısaltması varsa ve mağaza linki
+    # sadece genel arama linkiyse (/ara?q=...) ya da boşsa, kampanya kısaltmasını da çözüp tam ürün linkini al!
+    campaign_short = frag_info.get("campaign_url")
+    if campaign_short and (not store_url or "/ara?q=" in store_url):
+        try:
+            c_status, c_headers, _ = await http_get_no_redirect(campaign_short, client, curl_session)
+            if c_status in (301, 302, 303, 307, 308):
+                c_loc = c_headers.get("location") or c_headers.get("Location")
+                if c_loc:
+                    resolved_camp = clean_store_url(c_loc)
+                    if resolved_camp and resolved_camp.startswith("http"):
+                        store_url = resolved_camp
+        except Exception:
+            pass
+
+    if not store_url and current_url and "onual.com" not in urlparse(current_url).netloc.lower():
         store_url = clean_store_url(current_url)
 
     m_title = TITLE_RE.search(html_text)
@@ -630,12 +659,9 @@ def format_notification_message(res: dict) -> str:
         hist_str = " ← ".join(ph["recent"]) + " TL"
         lines.append(f"📉 **Geçmiş:** {hist_str}")
 
-    # 3. Satır: Mağaza Linki (Sepete ekle kaldırıldı)
+    # 3. Satır: Sadece çözülmüş temiz Mağaza Linki (kısaltma/aracı kampanya linklerini gösterme)
     if res.get("store_url"):
         lines.append(f"🛍️ {res['store_url']}")
-
-    if res.get("campaign_url") and res.get("campaign_url") != res.get("store_url"):
-        lines.append(f"🔗 **Kampanya:** {res['campaign_url']}")
 
     return "\n".join(lines)
 
@@ -664,6 +690,10 @@ async def run_bot(auth_only: bool = False):
     source_channels = parse_channels(SOURCE_CHANNELS_RAW)
 
     limits = httpx.Limits(max_keepalive_connections=20, max_connections=40, keepalive_expiry=120.0)
+    curl_session = CurlAsyncSession(impersonate="chrome120", headers=HEADERS) if HAS_CURL_CFFI else None
+    if HAS_CURL_CFFI:
+        logger.info("curl_cffi (Chrome 120 TLS Impersonation) aktif - Cloudflare & Akamai korumaları aşılacak.")
+
     async with httpx.AsyncClient(headers=HEADERS, http2=True, timeout=6.0, limits=limits) as http_client:
         try:
             await asyncio.gather(
@@ -721,7 +751,7 @@ async def run_bot(auth_only: bool = False):
                     logger.info("Yeni mesajda %d adet tekil link yakalandı: %s", len(urls), urls)
 
                     tasks = [
-                        resolve_discount_link(u, http_client, fallback_title, fallback_price)
+                        resolve_discount_link(u, http_client, fallback_title, fallback_price, curl_session=curl_session)
                         for u in urls
                     ]
                     results = await asyncio.gather(*tasks, return_exceptions=True)
