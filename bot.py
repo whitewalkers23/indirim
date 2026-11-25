@@ -1,0 +1,804 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import html
+import json
+import logging
+import os
+import re
+import sys
+import time
+import zlib
+from urllib.parse import parse_qs, unquote, urlparse, urlunparse
+
+import httpx
+from dotenv import load_dotenv
+from telethon import TelegramClient, events
+from telethon.errors import FloodWaitError
+from telethon.tl.functions.messages import CheckChatInviteRequest
+from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
+
+# Log yapılandırması
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("indirim_bot")
+
+load_dotenv()
+
+API_ID_RAW = os.getenv("API_ID", "").strip()
+API_HASH = os.getenv("API_HASH", "").strip()
+SOURCE_CHANNELS_RAW = os.getenv(
+    "SOURCE_CHANNELS",
+    "https://t.me/onual_firsat,https://t.me/onual_ekstra,https://t.me/TAZEFIRSAT",
+).strip()
+TARGET_CHAT_RAW = os.getenv("TARGET_CHAT", "https://t.me/+f96qgXNcT203OTFk").strip()
+SESSION_NAME = os.getenv("SESSION_NAME", "indirim_bot").strip()
+
+# Aynı ürün/linkin tekrar gönderilmesini engelleyen süre (saniye) - 10 dakika
+DEDUP_TTL_SECONDS = int(os.getenv("DEDUP_TTL_SECONDS", "600"))
+SESSION_B64 = os.getenv("SESSION_B64", "").strip()
+
+
+def restore_session_from_env():
+    """Bulut ortamlarında (Render/Koyeb) SESSION_B64 ortam değişkeninden .session dosyasını oluşturur."""
+    session_file = f"{SESSION_NAME}.session"
+    if os.path.exists(session_file) and os.path.getsize(session_file) > 0:
+        return
+    if not SESSION_B64:
+        return
+    try:
+        raw_bytes = base64.b64decode(SESSION_B64)
+        try:
+            session_bytes = zlib.decompress(raw_bytes)
+        except zlib.error:
+            session_bytes = raw_bytes
+        with open(session_file, "wb") as f:
+            f.write(session_bytes)
+        logger.info("Bulut oturum dosyası (%s) SESSION_B64 değişkeninden başarıyla oluşturuldu.", session_file)
+    except Exception as exc:
+        logger.error("SESSION_B64 çözülürken hata: %s", exc)
+
+
+async def start_health_server():
+    """Render.com ve Koyeb ücretsiz Web Service katmanı için HTTP Health Check sunucusu."""
+    port = int(os.getenv("PORT", "8080"))
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            await asyncio.wait_for(reader.read(1024), timeout=2.0)
+            body = b"OK - Telegram Indirim Botu 7/24 Aktif\n"
+            response = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain; charset=utf-8\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                b"Connection: close\r\n\r\n" + body
+            )
+            writer.write(response)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    try:
+        server = await asyncio.start_server(handle_client, "0.0.0.0", port)
+        logger.info("Bulut Health-Check HTTP sunucusu 0.0.0.0:%d portunda dinleniyor.", port)
+        return server
+    except Exception as exc:
+        logger.warning("Health-Check portu (%d) açılamadı (yerel çalışmada normaldir): %s", port, exc)
+        return None
+
+if not API_ID_RAW or not API_HASH:
+    logger.error(".env dosyasında API_ID ve API_HASH tanımlı olmalıdır!")
+    sys.exit(1)
+
+API_ID = int(API_ID_RAW)
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Mobile Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+# Desteklenen tüm aracı / kısaltma ve mağaza domainleri
+SUPPORTED_DOMAINS = (
+    "onual.com",
+    "onu.al",
+    "zxro.com",
+    "publicis.link",
+    "link.amazon",
+    "amzlinks.in",
+    "ty.gl",
+    "app.hb.biz",
+    "sl.n11.com",
+    "paylaskazan.teknosa.com",
+    "fenom.io",
+    "tr.rdrtr.com",
+    "amazon.com.tr",
+    "amzn.eu",
+    "amzn.to",
+)
+
+# Kanal mesajlarında görmezden gelinecek tanıtım / arama linkleri
+IGNORED_DOMAINS = (
+    "google.com",
+    "tazefirsat.com",
+    "t.me",
+    "telegram.org",
+    "whatsapp.com",
+    "instagram.com",
+    "twitter.com",
+    "x.com",
+    "youtube.com",
+)
+
+URL_REGEX = re.compile(
+    r"https?://[^\s<>\"')]+",
+    re.IGNORECASE,
+)
+
+BUTTON_HREF_RE = re.compile(
+    r'<a\s+[^>]*href="([^"]+)"[^>]*id="buton"|<a\s+[^>]*id="buton"[^>]*href="([^"]+)"',
+    re.IGNORECASE,
+)
+TITLE_RE = re.compile(
+    r'<span\s+class="product-detail-title-text">([^<]+)</span>',
+    re.IGNORECASE,
+)
+PRODUCT_IMG_RE = re.compile(
+    r'<img\s+[^>]*src="([^"]+)"[^>]*class="product-detail-image"|<meta\s+property="og:image"\s+content="([^"]+)"',
+    re.IGNORECASE,
+)
+PRICE_HTML_RE = re.compile(
+    r'id="priceDisplay"[^>]*>([^<]+)</div>',
+    re.IGNORECASE,
+)
+PRICE_HISTORY_JSON_RE = re.compile(
+    r'<script\s+type="application/json"\s+id="priceHistoryData">\s*(\{.*?\})\s*</script>',
+    re.IGNORECASE | re.DOTALL,
+)
+STAT_MIN_RE = re.compile(r'id="statMin"[^>]*>([^<]+)</span>', re.IGNORECASE)
+STAT_AVG_RE = re.compile(r'id="statAverage"[^>]*>([^<]+)</span>', re.IGNORECASE)
+STAT_MAX_RE = re.compile(r'id="statMax"[^>]*>([^<]+)</span>', re.IGNORECASE)
+AMAZON_ASIN_RE = re.compile(
+    r"(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})",
+    re.IGNORECASE,
+)
+MSG_PRICE_RE = re.compile(
+    r"(?:🏷️|💳|💰|Fiyat[:\s]*)\s*([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?\s*TL)",
+    re.IGNORECASE,
+)
+
+# #link_x=... kampanya kısaltmaları (onual.com product.js içindeki tablo)
+CAMPAIGN_LINK_CONFIGS = {
+    "link_t": "https://paylaskazan.teknosa.com/teknosa-",
+    "link_h": "https://app.hb.biz/",
+    "link_n": "https://sl.n11.com/n/",
+    "link_y": "https://ty.gl/",
+    "link_m": "https://www.yukarikaydir.com/migros/",
+    "link_p": "https://publicis.link/",
+    "link_f": "https://fenom.io/",
+    "link_a": "https://link.amazon/",
+}
+
+# Son gönderilen mesaj ve linklerin önbelleği (çift/kopya gönderimi önlemek için)
+PROCESSED_EVENT_IDS: set[tuple[int, int]] = set()
+RECENT_SENT_URLS: dict[str, float] = {}
+
+
+def is_duplicate_store_url(store_url: str, asin: str | None = None) -> bool:
+    """Aynı mağaza linkinin veya ASIN kodunun kısa süre içinde iki kez gönderilmesini önler."""
+    now = time.monotonic()
+    # Süresi dolmuş kayıtları temizle
+    expired = [k for k, ts in RECENT_SENT_URLS.items() if now - ts > DEDUP_TTL_SECONDS]
+    for k in expired:
+        RECENT_SENT_URLS.pop(k, None)
+
+    key = f"asin:{asin}" if asin else f"url:{store_url.strip().lower()}"
+    if key in RECENT_SENT_URLS:
+        return True
+
+    RECENT_SENT_URLS[key] = now
+    return False
+
+
+def parse_channels(raw: str) -> list[str | int]:
+    channels: list[str | int] = []
+    for item in raw.split(","):
+        s = item.strip()
+        if not s:
+            continue
+        if s.lstrip("-").isdigit():
+            channels.append(int(s))
+        else:
+            s = re.sub(r"^https?://(?:www\.)?t\.me/(?:s/)?", "", s).strip("/")
+            s = s.lstrip("@")
+            if s and s not in channels:
+                channels.append(s)
+    return channels
+
+
+async def resolve_target_entity(client: TelegramClient, raw_target: str):
+    """Hedef kanalı (normal kullanıcı adı, ID veya https://t.me/+... gizli davet linki) çözer."""
+    s = raw_target.strip()
+    if s.lstrip("-").isdigit():
+        return int(s)
+
+    # Gizli kanal davet linki kontrolü: https://t.me/+XXXX veya https://t.me/joinchat/XXXX
+    m_invite = re.search(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", s)
+    if m_invite:
+        invite_hash = m_invite.group(1)
+        try:
+            invite_info = await client(CheckChatInviteRequest(hash=invite_hash))
+            chat = getattr(invite_info, "chat", None)
+            if chat is not None:
+                logger.info("Gizli hedef kanal çözüldü: %s (ID: %s)", getattr(chat, "title", ""), chat.id)
+                return chat
+        except Exception as exc:
+            logger.warning("CheckChatInviteRequest uyarısı (%s), get_entity deneniyor...", exc)
+
+    return await client.get_entity(s)
+
+
+def clean_store_url(raw_url: str) -> str:
+    """Mağaza linklerindeki affiliate/takip parametrelerini (tag=, utm_, adjust_ vb.) temizler."""
+    url = html.unescape(raw_url).strip()
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+
+    # 1. zxro.com/u/?redirect=1&url=... veya tr.rdrtr.com/aff_c?...&url=... veya adjust_redirect=...
+    qs = parse_qs(parsed.query)
+    for redirect_param in ("url", "adjust_redirect", "ulp", "u"):
+        if redirect_param in qs and qs[redirect_param]:
+            inner = unquote(qs[redirect_param][0])
+            if inner.startswith("http"):
+                return clean_store_url(inner)
+
+    # 2. Amazon TR linkiyse ve ASIN içeriyorsa tertemiz https://www.amazon.com.tr/dp/ASIN döndür
+    if "amazon.com.tr" in host:
+        m = AMAZON_ASIN_RE.search(parsed.path)
+        if m:
+            asin = m.group(1).upper()
+            return f"https://www.amazon.com.tr/dp/{asin}"
+
+    # 3. Trendyol, Teknosa, Hepsiburada vb. mağazalarda takip parametrelerini temizle
+    if any(s in host for s in ("trendyol.com", "teknosa.com", "n11.com", "boyner.com.tr", "mediamarkt.com.tr")):
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+
+    return url
+
+
+def parse_fragment_info(fragment: str) -> dict[str, str]:
+    if not fragment:
+        return {}
+    qs = parse_qs(fragment)
+    info: dict[str, str] = {}
+    for key in ("fiyat", "kupon", "coklu"):
+        if key in qs and qs[key]:
+            info[key] = qs[key][0].strip()
+
+    for key, prefix in CAMPAIGN_LINK_CONFIGS.items():
+        if key in qs and qs[key]:
+            code = qs[key][0].strip()
+            if re.match(r"^[A-Za-z0-9_-]{1,30}$", code):
+                info["campaign_url"] = prefix + code
+    return info
+
+
+def extract_amazon_asin(url: str | None) -> str | None:
+    if not url:
+        return None
+    parsed = urlparse(url)
+    if "amazon.com.tr" not in parsed.netloc.lower():
+        return None
+    m = AMAZON_ASIN_RE.search(parsed.path)
+    return m.group(1).upper() if m else None
+
+
+def extract_price_history(html_text: str) -> dict | None:
+    """onual.com HTML sayfasındaki fiyat geçmişi JSON verisini ve istatistikleri 0 ms ek gecikmeyle ayıklar."""
+    if not html_text:
+        return None
+
+    m_min = STAT_MIN_RE.search(html_text)
+    m_avg = STAT_AVG_RE.search(html_text)
+    m_max = STAT_MAX_RE.search(html_text)
+
+    stat_min = html.unescape(m_min.group(1)).strip() if m_min else None
+    stat_avg = html.unescape(m_avg.group(1)).strip() if m_avg else None
+    stat_max = html.unescape(m_max.group(1)).strip() if m_max else None
+
+    history_items: list[dict] = []
+    m_json = PRICE_HISTORY_JSON_RE.search(html_text)
+    if m_json:
+        try:
+            data = json.loads(m_json.group(1))
+            raw_list = data.get("history") or []
+            if isinstance(raw_list, list):
+                history_items = raw_list
+        except Exception:
+            pass
+
+    if not stat_min and not stat_avg and not stat_max and not history_items:
+        return None
+
+    # Son 4 fiyat hareketini sadece rakam olarak (yeniden eskiye) formatla
+    recent_prices: list[str] = []
+    for item in reversed(history_items[-4:]):
+        fiyat = item.get("fiyat")
+        if fiyat is not None:
+            try:
+                p_str = f"{int(fiyat):,}".replace(",", ".")
+            except Exception:
+                p_str = str(fiyat)
+            if not recent_prices or recent_prices[-1] != p_str:
+                recent_prices.append(p_str)
+
+    return {
+        "min": stat_min,
+        "avg": stat_avg,
+        "max": stat_max,
+        "recent": recent_prices,
+    }
+
+
+def extract_message_context(msg_text: str) -> tuple[str | None, str | None]:
+    """Telegram mesaj metninden ürün başlığını ve fiyat bilgisini yedek olarak ayıklar."""
+    if not msg_text:
+        return None, None
+    lines = [line.strip() for line in msg_text.splitlines() if line.strip()]
+    fallback_title = None
+    if lines:
+        first = re.sub(r"https?://\S+", "", lines[0]).strip("🔎👉👈* _")
+        if len(first) > 3:
+            fallback_title = first
+
+    fallback_price = None
+    m_price = MSG_PRICE_RE.search(msg_text)
+    if m_price:
+        fallback_price = m_price.group(1).strip()
+
+    return fallback_title, fallback_price
+
+
+async def resolve_discount_link(
+    url: str,
+    client: httpx.AsyncClient,
+    fallback_title: str | None = None,
+    fallback_price: str | None = None,
+) -> dict:
+    t0 = time.perf_counter()
+    current_url = html.unescape(url.strip())
+    fragment = urlparse(current_url).fragment
+
+    parsed_init = urlparse(current_url)
+    init_host = parsed_init.netloc.lower()
+    if init_host in ("onu.al", "www.onu.al"):
+        current_url = f"https://zxro.com{parsed_init.path}"
+    elif init_host in ("link.amazon", "www.link.amazon"):
+        current_url = f"https://amzlinks.in{parsed_init.path}"
+
+    if "amazon.com.tr" in init_host:
+        cleaned = clean_store_url(current_url)
+        asin = extract_amazon_asin(cleaned)
+        return {
+            "input_url": url,
+            "title": fallback_title,
+            "store_url": cleaned,
+            "fiyat": fallback_price,
+            "kupon": None,
+            "coklu": None,
+            "campaign_url": None,
+            "asin": asin,
+            "amazon_cart_url": (
+                f"https://www.amazon.com.tr/gp/aws/cart/add.html?ASIN.1={asin}&Quantity.1=1"
+                if asin
+                else None
+            ),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
+
+    resp = None
+    for _ in range(6):
+        p_curr = urlparse(current_url)
+        curr_host = p_curr.netloc.lower()
+
+        cleaned_candidate = clean_store_url(current_url)
+        if cleaned_candidate != current_url:
+            asin = extract_amazon_asin(cleaned_candidate)
+            frag_info = parse_fragment_info(fragment)
+            return {
+                "input_url": url,
+                "title": fallback_title,
+                "store_url": cleaned_candidate,
+                "fiyat": frag_info.get("fiyat") or fallback_price,
+                "kupon": frag_info.get("kupon"),
+                "coklu": frag_info.get("coklu"),
+                "campaign_url": frag_info.get("campaign_url"),
+                "asin": asin,
+                "amazon_cart_url": (
+                    f"https://www.amazon.com.tr/gp/aws/cart/add.html?ASIN.1={asin}&Quantity.1=1"
+                    if asin
+                    else None
+                ),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+            }
+
+        if any(
+            store in curr_host
+            for store in (
+                "amazon.com.tr",
+                "trendyol.com",
+                "hepsiburada.com",
+                "teknosa.com",
+                "n11.com",
+                "pazarama.com",
+                "boyner.com.tr",
+                "mediamarkt.com.tr",
+            )
+        ):
+            cleaned_final = clean_store_url(current_url)
+            asin = extract_amazon_asin(cleaned_final)
+            frag_info = parse_fragment_info(fragment)
+            return {
+                "input_url": url,
+                "title": fallback_title,
+                "store_url": cleaned_final,
+                "fiyat": frag_info.get("fiyat") or fallback_price,
+                "kupon": frag_info.get("kupon"),
+                "coklu": frag_info.get("coklu"),
+                "campaign_url": frag_info.get("campaign_url"),
+                "asin": asin,
+                "amazon_cart_url": (
+                    f"https://www.amazon.com.tr/gp/aws/cart/add.html?ASIN.1={asin}&Quantity.1=1"
+                    if asin
+                    else None
+                ),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+            }
+
+        fetch_url = current_url.split("#")[0]
+        resp = await client.get(fetch_url, follow_redirects=False)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("location")
+            if not loc:
+                break
+            loc_parsed = urlparse(loc)
+            if loc_parsed.fragment:
+                fragment = loc_parsed.fragment
+            if not loc_parsed.netloc:
+                base = urlparse(fetch_url)
+                current_url = f"{base.scheme}://{base.netloc}{loc}"
+            else:
+                current_url = loc
+            continue
+        break
+
+    html_text = resp.text if resp else ""
+
+    store_url = None
+    m_btn = BUTTON_HREF_RE.search(html_text)
+    if m_btn:
+        raw_href = m_btn.group(1) or m_btn.group(2)
+        store_url = clean_store_url(raw_href)
+    elif current_url and "onual.com" not in urlparse(current_url).netloc.lower():
+        store_url = clean_store_url(current_url)
+
+    m_title = TITLE_RE.search(html_text)
+    title = (html.unescape(m_title.group(1)).strip() if m_title else None) or fallback_title
+
+    image_url = None
+    for m_img in PRODUCT_IMG_RE.finditer(html_text):
+        candidate_img = html.unescape(m_img.group(1) or m_img.group(2) or "").strip()
+        if candidate_img.startswith("http"):
+            image_url = candidate_img
+            break
+
+    frag_info = parse_fragment_info(fragment)
+    fiyat = frag_info.get("fiyat")
+    if not fiyat:
+        m_price = PRICE_HTML_RE.search(html_text)
+        if m_price:
+            fiyat = html.unescape(m_price.group(1)).strip().replace("TL", "").strip()
+    if not fiyat:
+        fiyat = fallback_price
+
+    asin = extract_amazon_asin(store_url) if store_url else None
+    price_history = extract_price_history(html_text)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    return {
+        "input_url": url,
+        "resolved_onual_url": current_url,
+        "title": title,
+        "image_url": image_url,
+        "store_url": store_url,
+        "fiyat": fiyat,
+        "kupon": frag_info.get("kupon"),
+        "coklu": frag_info.get("coklu"),
+        "campaign_url": frag_info.get("campaign_url"),
+        "asin": asin,
+        "price_history": price_history,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def is_supported_candidate_url(raw_url: str) -> bool:
+    try:
+        host = urlparse(raw_url).netloc.lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if any(ign in host for ign in IGNORED_DOMAINS):
+        return False
+    return any(d in host for d in SUPPORTED_DOMAINS)
+
+
+def normalize_input_url(u: str) -> str:
+    """URL karşılaştırması için sonundaki gereksiz işaretleri ve slash'ları temizler."""
+    u = html.unescape(u.strip()).rstrip(".,;!)")
+    return u
+
+
+def extract_candidate_urls(event) -> list[str]:
+    urls: list[str] = []
+    seen_norm: set[str] = set()
+    text = event.raw_text or ""
+
+    def add_url(candidate: str):
+        norm = normalize_input_url(candidate)
+        # Hem tam URL hem de fragment'sız temel URL bazında aynı mesajda kopya olmasını engelle
+        base_key = norm.split("#")[0].rstrip("/").lower()
+        if is_supported_candidate_url(norm) and base_key not in seen_norm:
+            seen_norm.add(base_key)
+            urls.append(norm)
+
+    # 1. Metin içindeki açık URL'ler
+    for m in URL_REGEX.finditer(text):
+        add_url(m.group(0))
+
+    # 2. Gizli/formatlı link entity'leri
+    if event.message and event.message.entities:
+        for ent in event.message.entities:
+            ent_url = None
+            if isinstance(ent, MessageEntityTextUrl):
+                ent_url = ent.url
+            elif isinstance(ent, MessageEntityUrl):
+                ent_url = text[ent.offset : ent.offset + ent.length]
+            if ent_url:
+                add_url(ent_url)
+
+    # 3. Mesaj altı inline butonlardaki URL'ler
+    if event.message and event.message.buttons:
+        for row in event.message.buttons:
+            for btn in row:
+                btn_url = getattr(btn, "url", None)
+                if btn_url:
+                    add_url(btn_url)
+
+    return urls
+
+
+def format_notification_message(res: dict) -> str:
+    lines: list[str] = []
+    title = res.get("title") or "İndirim Fırsatı"
+    lines.append(f"🔥 **{title}**")
+
+    # 1. Satır: Şu anki fiyat (Mavi 🔵), Ortalama (Yeşil 🟢), En Düşük (Kırmızı 🔴) kalın punto ile
+    price_parts: list[str] = []
+    if res.get("fiyat"):
+        price_str = str(res["fiyat"]).strip()
+        if not price_str.upper().endswith("TL"):
+            price_str = f"{price_str} TL"
+        price_parts.append(f"🔵 **{price_str}**")
+
+    ph = res.get("price_history") or {}
+    if ph.get("avg"):
+        price_parts.append(f"🟢 **Ort: {ph['avg']}**")
+    if ph.get("min"):
+        price_parts.append(f"🔴 **En Düşük: {ph['min']}**")
+
+    if price_parts:
+        lines.append("  •  ".join(price_parts))
+
+    # Varsa Kupon ve Çoklu Alım satırı
+    extra_parts: list[str] = []
+    if res.get("kupon"):
+        extra_parts.append(f"🎟️ **Kupon:** `{res['kupon']}`")
+    if res.get("coklu"):
+        parts = res["coklu"].split("-")
+        if len(parts) == 2:
+            extra_parts.append(f"📦 **{parts[0]} adetx{parts[1]} TL**")
+    if extra_parts:
+        lines.append("  •  ".join(extra_parts))
+
+    # 2. Satır: Kompakt fiyat geçmişi (varsa)
+    if ph.get("recent"):
+        hist_str = " ← ".join(ph["recent"]) + " TL"
+        lines.append(f"📉 **Geçmiş:** {hist_str}")
+
+    # 3. Satır: Mağaza Linki (Sepete ekle kaldırıldı)
+    if res.get("store_url"):
+        lines.append(f"🛍️ {res['store_url']}")
+
+    if res.get("campaign_url") and res.get("campaign_url") != res.get("store_url"):
+        lines.append(f"🔗 **Kampanya:** {res['campaign_url']}")
+
+    return "\n".join(lines)
+
+
+async def warmup_connections(http_client: httpx.AsyncClient):
+    """Sık kullanılan kısaltma sunucularıyla HTTP/2 TLS oturumunu sıcak tutar."""
+    while True:
+        try:
+            await asyncio.gather(
+                http_client.head("https://onual.com/"),
+                http_client.head("https://zxro.com/"),
+                http_client.head("https://publicis.link/"),
+                return_exceptions=True,
+            )
+        except Exception:
+            pass
+        await asyncio.sleep(45)
+
+
+async def run_bot(auth_only: bool = False):
+    restore_session_from_env()
+    health_server = None
+    if not auth_only:
+        health_server = await start_health_server()
+
+    source_channels = parse_channels(SOURCE_CHANNELS_RAW)
+
+    limits = httpx.Limits(max_keepalive_connections=20, max_connections=40, keepalive_expiry=120.0)
+    async with httpx.AsyncClient(headers=HEADERS, http2=True, timeout=6.0, limits=limits) as http_client:
+        try:
+            await asyncio.gather(
+                http_client.head("https://onual.com/"),
+                http_client.head("https://zxro.com/"),
+                return_exceptions=True,
+            )
+        except Exception:
+            pass
+
+        while True:
+            client = TelegramClient(
+                SESSION_NAME,
+                API_ID,
+                API_HASH,
+                connection_retries=None,
+                retry_delay=2,
+                auto_reconnect=True,
+                request_retries=5,
+            )
+
+            try:
+                await client.start()
+                me = await client.get_me()
+                logger.info(
+                    "Telegram bağlantısı başarılı! Hesap: %s (@%s)",
+                    me.first_name,
+                    me.username or me.id,
+                )
+
+                if auth_only:
+                    logger.info("Oturum (.session) dosyası başarıyla oluşturuldu ve doğrulandı.")
+                    await client.disconnect()
+                    return
+
+                target_entity = await resolve_target_entity(client, TARGET_CHAT_RAW)
+                logger.info("Dinlenen kanallar: %s -> Hedef Kanal: %s", source_channels, TARGET_CHAT_RAW)
+
+                @client.on(events.NewMessage(chats=source_channels))
+                async def handler(event):
+                    # Aynı Telegram mesajının birden fazla kez işlenmesini engelle
+                    event_key = (event.chat_id, event.id)
+                    if event_key in PROCESSED_EVENT_IDS:
+                        return
+                    PROCESSED_EVENT_IDS.add(event_key)
+                    if len(PROCESSED_EVENT_IDS) > 1000:
+                        PROCESSED_EVENT_IDS.clear()
+
+                    raw_txt = event.raw_text or ""
+                    urls = extract_candidate_urls(event)
+                    if not urls:
+                        return
+
+                    fallback_title, fallback_price = extract_message_context(raw_txt)
+                    logger.info("Yeni mesajda %d adet tekil link yakalandı: %s", len(urls), urls)
+
+                    tasks = [
+                        resolve_discount_link(u, http_client, fallback_title, fallback_price)
+                        for u in urls
+                    ]
+                    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+                    for u, res in zip(urls, results):
+                        if isinstance(res, Exception):
+                            logger.error("Link çözülürken hata (%s): %s", u, res)
+                            continue
+                        store_url = res.get("store_url")
+                        if not store_url:
+                            logger.warning("Mağaza linki bulunamadı (%s)", u)
+                            continue
+
+                        # Aynı ürün/mağaza linkinin veya ASIN'in kısa süre içinde tekrar atılmasını engelle
+                        if is_duplicate_store_url(store_url, res.get("asin")):
+                            logger.info("Kopya ürün/link atlandı (zaten gönderildi): %s", store_url)
+                            continue
+
+                        msg_text = format_notification_message(res)
+                        # Önce kaynak Telegram mesajındaki hazır fotoğrafı kullan (0 ms), yoksa ürün sayfasındaki görseli kullan
+                        media_to_send = None
+                        if event.message and getattr(event.message, "photo", None):
+                            media_to_send = event.message.photo
+                        elif res.get("image_url"):
+                            media_to_send = res["image_url"]
+
+                        async def dispatch_notification():
+                            if media_to_send is not None:
+                                try:
+                                    await client.send_file(
+                                        target_entity,
+                                        file=media_to_send,
+                                        caption=msg_text,
+                                    )
+                                    return
+                                except Exception as img_exc:
+                                    logger.warning("Görsel gönderilemedi (%s), metin olarak gönderiliyor...", img_exc)
+                            await client.send_message(
+                                target_entity,
+                                msg_text,
+                                link_preview=False,
+                            )
+
+                        try:
+                            await dispatch_notification()
+                            logger.info(
+                                "Çözüldü ve hedef kanala gönderildi [%s ms]: %s",
+                                res.get("elapsed_ms"),
+                                store_url,
+                            )
+                        except FloodWaitError as e:
+                            logger.warning("FloodWait: %d saniye bekleniyor...", e.seconds)
+                            await asyncio.sleep(e.seconds)
+                            await dispatch_notification()
+
+                warmup_task = asyncio.create_task(warmup_connections(http_client))
+                try:
+                    await client.run_until_disconnected()
+                finally:
+                    warmup_task.cancel()
+
+            except (KeyboardInterrupt, SystemExit):
+                logger.info("Bot kullanıcı tarafından durduruldu.")
+                await client.disconnect()
+                break
+            except Exception as exc:
+                logger.error("Bağlantı koptu veya hata oluştu: %s. 5 saniye içinde yeniden bağlanılıyor...", exc)
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                await asyncio.sleep(5)
+
+
+if __name__ == "__main__":
+    auth_only_flag = "--auth-only" in sys.argv
+    try:
+        asyncio.run(run_bot(auth_only=auth_only_flag))
+    except KeyboardInterrupt:
+        pass

@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: telegram-indirim-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: SOURCE_CHANNELS
+        value: https://t.me/onual_firsat,https://t.me/onual_ekstra,https://t.me/TAZEFIRSAT
+      - key: TARGET_CHAT
+        value: https://t.me/+f96qgXNcT203OTFk
+      - key: SESSION_B64
+        sync: false
