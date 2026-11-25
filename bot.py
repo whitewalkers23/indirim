@@ -10,7 +10,7 @@ import re
 import sys
 import time
 import zlib
-from urllib.parse import parse_qs, unquote, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
 
 import httpx
 from dotenv import load_dotenv
@@ -425,14 +425,19 @@ def clean_store_url(raw_url: str) -> str:
             asin = m.group(1).upper()
             return f"https://www.amazon.com.tr/dp/{asin}"
 
-    # 3. Hepsiburada ürün sayfasıysa (?ftid=...&utm_... takip parametrelerini temizle, ancak /ara?q= ise q kalsın)
+    # 3. Hepsiburada veya N11 arama sayfasıysa (?q=... kalsın), ürün sayfasıysa takip parametrelerini temizle
     if "hepsiburada.com" in host:
         if parsed.path.startswith("/ara") and "q" in qs:
-            return f"https://www.hepsiburada.com/ara?q={qs['q'][0]}"
+            return f"https://www.hepsiburada.com/ara?q={quote(qs['q'][0])}"
         return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
 
-    # 4. Trendyol, Teknosa, N11, Boyner, MediaMarkt vb. mağazalarda takip parametrelerini temizle
-    if any(s in host for s in ("trendyol.com", "teknosa.com", "n11.com", "boyner.com.tr", "mediamarkt.com.tr", "pazarama.com")):
+    if "n11.com" in host:
+        if parsed.path.startswith("/arama") and "q" in qs:
+            return f"https://www.n11.com/arama?q={quote(qs['q'][0])}"
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+
+    # 4. Trendyol, Teknosa, Boyner, MediaMarkt vb. mağazalarda takip parametrelerini temizle
+    if any(s in host for s in ("trendyol.com", "teknosa.com", "boyner.com.tr", "mediamarkt.com.tr", "pazarama.com")):
         return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
 
     return url
@@ -529,6 +534,78 @@ def extract_message_context(msg_text: str) -> tuple[str | None, str | None]:
         fallback_price = m_price.group(1).strip()
 
     return fallback_title, fallback_price
+
+
+def slugify_tr(text: str) -> str:
+    """Ürün başlığını onual.com URL slug formatına çevirir."""
+    tr_map = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+    s = (text or "").translate(tr_map).lower()
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+
+
+def to_translate_proxy_url(onual_url: str) -> str:
+    """onual.com URL'sini Cloudflare ülke/veri merkezi engelini %100 aşan onual-com.translate.goog adresine çevirir."""
+    p = urlparse(onual_url)
+    path = p.path or "/"
+    q = p.query
+    tr_params = "_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
+    new_query = f"{q}&{tr_params}" if q else tr_params
+    return f"https://onual-com.translate.goog{path}?{new_query}"
+
+
+async def find_onual_product_via_translate(
+    fallback_title: str | None,
+    httpx_client: httpx.AsyncClient,
+    curl_session=None,
+) -> tuple[str | None, str]:
+    """
+    Bulut sunucularda (Render/Koyeb) zxro.com 403 verdiğinde ürün başlığından
+    onual-com.translate.goog (anasayfa + arama?parca=1) üzerinden gerçek ürün sayfasını ve #fragment bilgisini bulur.
+    """
+    if not fallback_title:
+        return None, ""
+
+    target_slug = slugify_tr(fallback_title)
+    if not target_slug:
+        return None, ""
+
+    link_re = re.compile(r'href="(https://onual-com\.translate\.goog/urun/[^"]+)"', re.IGNORECASE)
+
+    # 1. Önce onual-com.translate.goog anasayfasında ara (onual_firsat ürünlerinin tamamı buradadır)
+    try:
+        home_url = "https://onual-com.translate.goog/?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
+        st, _, home_html = await http_get_no_redirect(home_url, httpx_client, curl_session)
+        if st == 200 and home_html:
+            for m in link_re.finditer(home_html):
+                cand = html.unescape(m.group(1))
+                if target_slug in cand or (len(target_slug) >= 24 and target_slug[:24] in cand):
+                    frag = urlparse(cand).fragment
+                    return cand.split("#")[0], frag
+    except Exception as exc:
+        logger.warning("Translate anasayfa arama uyarısı: %s", exc)
+
+    # 2. Anasayfada yoksa (ör. onual_ekstra ürünleri) /arama?q=...&parca=1 uç noktasında ara
+    try:
+        words = [w for w in target_slug.split("-") if w][:7]
+        q_str = " ".join(words)
+        search_url = (
+            f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1"
+            "&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
+        )
+        st, _, search_html = await http_get_no_redirect(search_url, httpx_client, curl_session)
+        if st == 200 and search_html:
+            cands = [html.unescape(m.group(1)) for m in link_re.finditer(search_html)]
+            for cand in cands:
+                if target_slug in cand or (len(target_slug) >= 20 and target_slug[:20] in cand):
+                    frag = urlparse(cand).fragment
+                    return cand.split("#")[0], frag
+            if cands:
+                frag = urlparse(cands[0]).fragment
+                return cands[0].split("#")[0], frag
+    except Exception as exc:
+        logger.warning("Translate parca=1 arama uyarısı: %s", exc)
+
+    return None, ""
 
 
 async def http_get_no_redirect(url: str, httpx_client: httpx.AsyncClient, curl_session=None):
@@ -636,6 +713,24 @@ async def resolve_discount_link(
 
         fetch_url = current_url.split("#")[0]
         status_code, headers, resp_text = await http_get_no_redirect(fetch_url, client, curl_session)
+
+        # Eğer bulut sunucusu (Render/Koyeb) Türkiye dışı IP olduğu için zxro.com veya onual.com 403 dönerse:
+        if status_code == 403:
+            if "onual.com" in curr_host:
+                proxy_u = to_translate_proxy_url(fetch_url)
+                status_code, headers, resp_text = await http_get_no_redirect(proxy_u, client, curl_session)
+            elif "zxro.com" in curr_host or "onu.al" in curr_host:
+                proxy_prod_url, proxy_frag = await find_onual_product_via_translate(
+                    fallback_title, client, curl_session
+                )
+                if proxy_prod_url:
+                    if proxy_frag and not fragment:
+                        fragment = proxy_frag
+                    current_url = proxy_prod_url
+                    status_code, headers, resp_text = await http_get_no_redirect(
+                        proxy_prod_url, client, curl_session
+                    )
+
         if status_code in (301, 302, 303, 307, 308):
             loc = headers.get("location") or headers.get("Location")
             if not loc:
