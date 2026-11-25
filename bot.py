@@ -314,16 +314,16 @@ def format_notification_html(res: dict) -> str:
     if ph.get("min"):
         lines.append(f"🔵 <b>En Düşük: {html.escape(str(ph['min']))}</b>")
 
+    if ph.get("recent"):
+        hist_str = " ← ".join(html.escape(str(x)) for x in ph["recent"]) + " TL"
+        lines.append(f"📉 <b>Geçmiş:</b> {hist_str}")
+
     if res.get("kupon"):
         lines.append(f"🎟️ <b>Kupon:</b> <code>{html.escape(str(res['kupon']))}</code>")
     if res.get("coklu"):
         parts = str(res["coklu"]).split("-")
         if len(parts) == 2:
             lines.append(f"📦 <b>Çoklu Alım: {html.escape(parts[0])} adetx{html.escape(parts[1])} TL</b>")
-
-    if ph.get("recent"):
-        hist_str = " ← ".join(html.escape(str(x)) for x in ph["recent"]) + " TL"
-        lines.append(f"📉 <b>Geçmiş:</b> {hist_str}")
 
     if res.get("store_url"):
         lines.append(f"🛍️ {html.escape(res['store_url'])}")
@@ -791,16 +791,16 @@ def format_notification_message(res: dict) -> str:
     if ph.get("min"):
         lines.append(f"🔵 **En Düşük: {ph['min']}**")
 
+    if ph.get("recent"):
+        hist_str = " ← ".join(ph["recent"]) + " TL"
+        lines.append(f"📉 **Geçmiş:** {hist_str}")
+
     if res.get("kupon"):
         lines.append(f"🎟️ **Kupon:** `{res['kupon']}`")
     if res.get("coklu"):
         parts = res["coklu"].split("-")
         if len(parts) == 2:
             lines.append(f"📦 **Çoklu Alım: {parts[0]} adetx{parts[1]} TL**")
-
-    if ph.get("recent"):
-        hist_str = " ← ".join(ph["recent"]) + " TL"
-        lines.append(f"📉 **Geçmiş:** {hist_str}")
 
     if res.get("store_url"):
         lines.append(f"🛍️ {res['store_url']}")
