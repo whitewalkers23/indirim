@@ -216,6 +216,19 @@ CAMPAIGN_LINK_CONFIGS = {
 PROCESSED_EVENT_IDS: set[tuple[int, int]] = set()
 RECENT_SENT_URLS: dict[str, float] = {}
 
+# Render/Koyeb yurt dışı IP'sinde zxro.com/onual.com Cloudflare 403 döndüğünde True olur;
+# sonraki mesajlarda boşa 403 beklemeyip 0 ms ile doğrudan Translate proxy'ye geçer.
+ZXRO_CLOUDFLARE_BLOCKED: bool = False
+
+# Asla nihai mağaza linki (store_url) olarak kabul edilmeyecek aracı/kısaltma domainleri
+INTERMEDIATE_DOMAINS = (
+    "onual.com",
+    "onu.al",
+    "zxro.com",
+    "translate.goog",
+    "translate.google.com",
+)
+
 
 def is_duplicate_store_url(store_url: str, asin: str | None = None) -> bool:
     """Aynı mağaza linkinin veya ASIN kodunun kısa süre içinde iki kez gönderilmesini önler."""
@@ -384,6 +397,7 @@ async def send_via_bot_api(
     chat_id: str | int,
     res: dict,
     event_message=None,
+    pre_downloaded_photo: bytes | None = None,
 ) -> bool:
     """Bildirim düşmesi için mesajı ve fotoğrafı @WhiteWaker_bot (BOT_TOKEN) üzerinden gönderir."""
     if not BOT_TOKEN:
@@ -411,10 +425,10 @@ async def send_via_bot_api(
         except Exception as exc:
             logger.warning("Bot API URL sendPhoto uyarısı: %s", exc)
 
-    # 2. Kaynak Telegram mesajında fotoğraf varsa (ör. TAZEFIRSAT) RAM'e indirip Bot API ile gönder
-    if event_message and getattr(event_message, "photo", None):
+    # 2. Kaynak Telegram mesajında fotoğraf varsa (paralel indirilmiş veya anlık indirilecek) Bot API ile gönder
+    if pre_downloaded_photo or (event_message and getattr(event_message, "photo", None)):
         try:
-            photo_bytes = await event_message.download_media(bytes)
+            photo_bytes = pre_downloaded_photo or await event_message.download_media(bytes)
             if photo_bytes:
                 r = await http_client.post(
                     f"{base_api}/sendPhoto",
@@ -729,7 +743,7 @@ async def find_onual_product_via_translate(
 ) -> tuple[str | None, str]:
     """
     Bulut sunucularda (Render/Koyeb) zxro.com 403 verdiğinde ürün başlığı, fiyat ve mağaza bilgisinden
-    onual-com.translate.goog (önbelleksiz anasayfa + arama?parca=1) üzerinden gerçek ürün sayfasını bulur.
+    onual-com.translate.goog (önbelleksiz anasayfa + arama?parca=1 paralel) üzerinden gerçek ürün sayfasını bulur.
     """
     if not fallback_title:
         return None, ""
@@ -738,55 +752,86 @@ async def find_onual_product_via_translate(
     if not target_slug:
         return None, ""
 
-    cb = int(time.time() * 1000)
+    words = [w for w in target_slug.split("-") if w][:8]
+    q_str = " ".join(words)
 
-    # 1. Önce onual-com.translate.goog anasayfasında (_cb ile Google önbelleğini atlayarak) ara
-    try:
+    for attempt in range(2):
+        cb = int(time.time() * 1000) + attempt
         home_url = f"https://onual-com.translate.goog/?_cb={cb}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
-        st, _, home_html = await http_get_no_redirect(home_url, httpx_client, curl_session)
-        if st == 200 and home_html:
-            best_u, best_f, best_sc = pick_best_onual_candidate(
-                home_html, target_slug, fallback_price, fallback_store
-            )
-            if best_u and best_sc >= 70.0:
-                return best_u, best_f
-    except Exception as exc:
-        logger.warning("Translate anasayfa arama uyarısı: %s", exc)
-
-    # 2. Anasayfada yoksa (ör. onual_ekstra ürünleri) /arama?q=...&parca=1 uç noktasında ara
-    try:
-        words = [w for w in target_slug.split("-") if w][:8]
-        q_str = " ".join(words)
         search_url = (
             f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1&_cb={cb}"
             "&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
         )
-        st, _, search_html = await http_get_no_redirect(search_url, httpx_client, curl_session)
-        if st == 200 and search_html:
-            best_u, best_f, best_sc = pick_best_onual_candidate(
-                search_html, target_slug, fallback_price, fallback_store
-            )
-            if best_u and best_sc >= 50.0:
-                return best_u, best_f
-    except Exception as exc:
-        logger.warning("Translate parca=1 arama uyarısı: %s", exc)
+
+        # Anasayfa ve arama sorgusunu sırayla beklemek yerine aynı anda (paralel) çalıştır
+        home_res, search_res = await asyncio.gather(
+            http_get_no_redirect(home_url, httpx_client, curl_session),
+            http_get_no_redirect(search_url, httpx_client, curl_session),
+            return_exceptions=True,
+        )
+
+        home_u, home_f, home_sc = None, "", -1.0
+        if not isinstance(home_res, Exception):
+            st, _, home_html = home_res
+            if st == 200 and home_html:
+                home_u, home_f, home_sc = pick_best_onual_candidate(
+                    home_html, target_slug, fallback_price, fallback_store
+                )
+
+        if home_u and home_sc >= 70.0:
+            return home_u, home_f
+
+        if not isinstance(search_res, Exception):
+            st, _, search_html = search_res
+            if st == 200 and search_html:
+                search_u, search_f, search_sc = pick_best_onual_candidate(
+                    search_html, target_slug, fallback_price, fallback_store
+                )
+                if search_u and search_sc >= 50.0:
+                    # Eğer aynı ürün ID'si (-p-XXXX) anasayfada da varsa anasayfadaki zengin fragment'ı (#link_h, #kupon vb.) al
+                    m_pid = re.search(r"(-p-\d+)", search_u)
+                    if m_pid and not isinstance(home_res, Exception) and home_res[2]:
+                        pid_str = m_pid.group(1)
+                        m_home_link = re.search(
+                            rf'href="(https://onual-com\.translate\.goog/urun/[^"]*{re.escape(pid_str)}[^"]*)"',
+                            home_res[2],
+                        )
+                        if m_home_link:
+                            full_home_cand = html.unescape(m_home_link.group(1))
+                            h_frag = urlparse(full_home_cand).fragment
+                            if h_frag:
+                                search_f = h_frag
+                    return search_u, search_f
+
+        # İlk denemede bulunamadıysa (onual.com veritabanına yeni yazılıyor olabilir) 0.6 sn bekleyip 1 kez daha dene
+        if attempt == 0:
+            await asyncio.sleep(0.6)
 
     return None, ""
 
 
 async def http_get_no_redirect(url: str, httpx_client: httpx.AsyncClient, curl_session=None):
     """Bulut (Render/Koyeb) Cloudflare ve Akamai (app.hb.biz) engellerini aşmak için önce curl_cffi (Chrome TLS), yoksa httpx kullanır."""
+    global ZXRO_CLOUDFLARE_BLOCKED
+    host = urlparse(url).netloc.lower()
+    is_onual_or_zxro = "zxro.com" in host or "onual.com" in host or "onu.al" in host
+
     if curl_session is not None:
         resp = await curl_session.get(url, allow_redirects=False, timeout=6.0)
-        # Eğer Cloudflare 403 dönerse Safari 17 TLS profili ile anında yedek deneme yap
-        if resp.status_code == 403 and HAS_CURL_CFFI:
-            async with CurlAsyncSession(
-                impersonate="safari17_0",
-                headers={"Accept-Language": "tr-TR,tr;q=0.9"},
-            ) as fallback_s:
-                resp = await fallback_s.get(url, allow_redirects=False, timeout=6.0)
+        if resp.status_code == 403:
+            if is_onual_or_zxro:
+                # zxro.com / onual.com 403'ü ülke (Geo-IP) engelidir; Safari ile tekrar denemek sadece ~600ms kaybettirir
+                ZXRO_CLOUDFLARE_BLOCKED = True
+            elif HAS_CURL_CFFI:
+                async with CurlAsyncSession(
+                    impersonate="safari17_0",
+                    headers={"Accept-Language": "tr-TR,tr;q=0.9"},
+                ) as fallback_s:
+                    resp = await fallback_s.get(url, allow_redirects=False, timeout=6.0)
         return resp.status_code, resp.headers, resp.text
     resp = await httpx_client.get(url, follow_redirects=False)
+    if resp.status_code == 403 and is_onual_or_zxro:
+        ZXRO_CLOUDFLARE_BLOCKED = True
     return resp.status_code, resp.headers, resp.text
 
 
@@ -833,6 +878,7 @@ async def resolve_discount_link(
         }
 
     resp_text = ""
+    parallel_campaign_task = None
     for _ in range(6):
         p_curr = urlparse(current_url)
         curr_host = p_curr.netloc.lower()
@@ -847,7 +893,7 @@ async def resolve_discount_link(
                 "store_url": cleaned_candidate,
                 "fiyat": frag_info.get("fiyat") or fallback_price,
                 "kupon": frag_info.get("kupon"),
-                "coklu": frag_info.get("coklu"),
+                "coklu": frag_info.get("coklu") or fallback_coklu,
                 "notes": fallback_notes or [],
                 "campaign_url": frag_info.get("campaign_url"),
                 "asin": asin,
@@ -876,7 +922,7 @@ async def resolve_discount_link(
                 "store_url": cleaned_final,
                 "fiyat": frag_info.get("fiyat") or fallback_price,
                 "kupon": frag_info.get("kupon"),
-                "coklu": frag_info.get("coklu"),
+                "coklu": frag_info.get("coklu") or fallback_coklu,
                 "notes": fallback_notes or [],
                 "campaign_url": frag_info.get("campaign_url"),
                 "asin": asin,
@@ -884,7 +930,11 @@ async def resolve_discount_link(
             }
 
         fetch_url = current_url.split("#")[0]
-        status_code, headers, resp_text = await http_get_no_redirect(fetch_url, client, curl_session)
+        # Render/Koyeb üzerinde zxro.com Cloudflare Geo-IP engeli tespit edildiyse boşa 403 beklemeyip 0 ms ile doğrudan Translate proxy'ye geç
+        if ZXRO_CLOUDFLARE_BLOCKED and ("zxro.com" in curr_host or "onu.al" in curr_host):
+            status_code, headers, resp_text = 403, {}, ""
+        else:
+            status_code, headers, resp_text = await http_get_no_redirect(fetch_url, client, curl_session)
 
         # Eğer bulut sunucusu (Render/Koyeb) Türkiye dışı IP olduğu için zxro.com veya onual.com 403 dönerse:
         if status_code == 403:
@@ -903,6 +953,12 @@ async def resolve_discount_link(
                     if proxy_frag and not fragment:
                         fragment = proxy_frag
                     current_url = proxy_prod_url
+                    # Eğer fragment içinde kampanya kısaltması (#link_h, #link_y vb.) varsa ürün sayfasıyla paralel çözmeye başla
+                    early_camp = parse_fragment_info(fragment).get("campaign_url")
+                    if early_camp and parallel_campaign_task is None:
+                        parallel_campaign_task = asyncio.create_task(
+                            http_get_no_redirect(early_camp, client, curl_session)
+                        )
                     status_code, headers, resp_text = await http_get_no_redirect(
                         proxy_prod_url, client, curl_session
                     )
@@ -936,7 +992,11 @@ async def resolve_discount_link(
     campaign_short = frag_info.get("campaign_url")
     if campaign_short and (not store_url or "/ara?q=" in store_url):
         try:
-            c_status, c_headers, _ = await http_get_no_redirect(campaign_short, client, curl_session)
+            if parallel_campaign_task is not None:
+                c_status, c_headers, _ = await parallel_campaign_task
+                parallel_campaign_task = None
+            else:
+                c_status, c_headers, _ = await http_get_no_redirect(campaign_short, client, curl_session)
             if c_status in (301, 302, 303, 307, 308):
                 c_loc = c_headers.get("location") or c_headers.get("Location")
                 if c_loc:
@@ -945,14 +1005,19 @@ async def resolve_discount_link(
                         store_url = resolved_camp
         except Exception:
             pass
+    elif parallel_campaign_task is not None:
+        parallel_campaign_task.cancel()
 
     if (
         not store_url
         and current_url
-        and "onual.com" not in urlparse(current_url).netloc.lower()
-        and "onual-com.translate.goog" not in urlparse(current_url).netloc.lower()
+        and not any(d in urlparse(current_url).netloc.lower() for d in INTERMEDIATE_DOMAINS)
     ):
         store_url = clean_store_url(current_url)
+
+    # Aracı linklerin (zxro.com, onu.al, translate.goog) çözümlenmeden mağaza linki olarak gitmesini kesin olarak engelle
+    if store_url and any(d in urlparse(store_url).netloc.lower() for d in INTERMEDIATE_DOMAINS):
+        store_url = None
 
     m_title = TITLE_RE.search(html_text)
     title = (html.unescape(m_title.group(1)).strip() if m_title else None) or fallback_title
@@ -1090,19 +1155,26 @@ def format_notification_message(res: dict) -> str:
     return "\n".join(lines)
 
 
-async def warmup_connections(http_client: httpx.AsyncClient):
-    """Sık kullanılan kısaltma sunucularıyla HTTP/2 TLS oturumunu sıcak tutar."""
+async def warmup_connections(http_client: httpx.AsyncClient, curl_session=None):
+    """Translate proxy ve Telegram Bot API ile HTTP/2 & TLS oturumlarını sürekli sıcak tutar (0 ms handshake)."""
+    tg_ping_url = f"https://api.telegram.org/bot{BOT_TOKEN}/getMe" if BOT_TOKEN else "https://api.telegram.org"
     while True:
         try:
-            await asyncio.gather(
-                http_client.head("https://onual.com/"),
-                http_client.head("https://zxro.com/"),
+            tasks = [
+                http_client.get(tg_ping_url),
                 http_client.head("https://publicis.link/"),
-                return_exceptions=True,
-            )
+            ]
+            if curl_session is not None:
+                tasks.append(
+                    curl_session.head(
+                        "https://onual-com.translate.goog/?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
+                        timeout=5.0,
+                    )
+                )
+            await asyncio.gather(*tasks, return_exceptions=True)
         except Exception:
             pass
-        await asyncio.sleep(45)
+        await asyncio.sleep(40)
 
 
 async def run_bot(auth_only: bool = False):
@@ -1195,6 +1267,11 @@ async def run_bot(auth_only: bool = False):
                     ) = extract_message_context(raw_txt)
                     logger.info("Yeni mesajda %d adet tekil link yakalandı: %s", len(urls), urls)
 
+                    # Mesajda fotoğraf varsa (ör. TAZEFIRSAT) link çözümüyle aynı anda paralel olarak RAM'e indirmeye başla
+                    photo_download_task = None
+                    if event.message and getattr(event.message, "photo", None):
+                        photo_download_task = asyncio.create_task(event.message.download_media(bytes))
+
                     tasks = [
                         resolve_discount_link(
                             u,
@@ -1209,6 +1286,13 @@ async def run_bot(auth_only: bool = False):
                         for u in urls
                     ]
                     results = await asyncio.gather(*tasks, return_exceptions=True)
+
+                    pre_downloaded_photo = None
+                    if photo_download_task is not None:
+                        try:
+                            pre_downloaded_photo = await photo_download_task
+                        except Exception:
+                            pre_downloaded_photo = None
 
                     for u, res in zip(urls, results):
                         if isinstance(res, Exception):
@@ -1238,6 +1322,7 @@ async def run_bot(auth_only: bool = False):
                                 bot_api_chat_id,
                                 res,
                                 event_message=event.message,
+                                pre_downloaded_photo=pre_downloaded_photo,
                             )
                             if sent_by_bot:
                                 return
@@ -1271,7 +1356,7 @@ async def run_bot(auth_only: bool = False):
                             await asyncio.sleep(e.seconds)
                             await dispatch_notification()
 
-                warmup_task = asyncio.create_task(warmup_connections(http_client))
+                warmup_task = asyncio.create_task(warmup_connections(http_client, curl_session))
                 try:
                     await client.run_until_disconnected()
                 finally:
