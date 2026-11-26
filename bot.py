@@ -858,12 +858,12 @@ async def find_onual_product_via_translate(
         except Exception as exc:
             logger.warning("Anasayfa arama uyarısı (%s): %s", home_url, exc)
 
-    # 2. Anasayfada yoksa (ör. onual_ekstra ürünleri) Türkçe karakterli orijinal kelimelerle /arama?q=...&parca=1 uç noktasında ara
+    # 2. Anasayfada yoksa (ör. onual_ekstra ürünleri) Türkçe karakterli orijinal kelimelerle ve s=1 (tam eşleşme sıralaması) ile ara
     try:
-        tr_words = re.findall(r"[A-Za-z0-9çğıöşüÇĞİÖŞÜ]+", fallback_title)[:7]
-        q_str = " ".join(tr_words) if tr_words else " ".join(target_slug.split("-")[:7])
+        tr_words = re.findall(r"[A-Za-z0-9çğıöşüÇĞİÖŞÜ]+", fallback_title)[:10]
+        q_str = " ".join(tr_words) if tr_words else " ".join(target_slug.split("-")[:10])
         search_url = (
-            f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1"
+            f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1&s=1"
             "&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
         )
         st, _, search_html = await http_get_no_redirect(search_url, httpx_client, curl_session)
@@ -874,7 +874,7 @@ async def find_onual_product_via_translate(
             if search_u and search_sc >= 60.0:
                 return search_u, search_f
     except Exception as exc:
-        logger.warning("Translate parca=1 arama uyarısı: %s", exc)
+        logger.warning("Translate parca=1&s=1 arama uyarısı: %s", exc)
 
     return None, ""
 
@@ -1152,13 +1152,25 @@ async def resolve_discount_link(
             break
 
     frag_info = parse_fragment_info(fragment)
-    fiyat = frag_info.get("fiyat")
+    frag_fiyat = frag_info.get("fiyat")
+    # Arama sayfasından (&s=1) gelen linklerde #fiyat eski katalog fiyatı olabildiği için,
+    # Telegram mesajında güncel indirimli fiyat (fallback_price) varsa ve daha düşükse (veya kullanici= yoksa) mesajdaki fiyatı esas al
+    if fallback_price and (
+        not frag_fiyat
+        or "kullanici=" not in fragment
+        or (
+            parse_price_value(fallback_price) is not None
+            and parse_price_value(frag_fiyat) is not None
+            and parse_price_value(fallback_price) < parse_price_value(frag_fiyat)
+        )
+    ):
+        fiyat = fallback_price
+    else:
+        fiyat = frag_fiyat
     if not fiyat:
         m_price = PRICE_HTML_RE.search(html_text)
         if m_price:
             fiyat = html.unescape(m_price.group(1)).strip().replace("TL", "").strip()
-    if not fiyat:
-        fiyat = fallback_price
 
     asin = extract_amazon_asin(store_url) if store_url else None
     price_history = extract_price_history(html_text) or await get_cross_ph()
