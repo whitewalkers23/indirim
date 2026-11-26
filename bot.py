@@ -373,7 +373,8 @@ def is_at_or_below_min_price(res: dict) -> bool:
     Ürünün güncel fiyatı (veya çoklu alım birim fiyatı):
     1) Geçmiş en düşük fiyata eşit veya altındaysa (Fiyat <= En Düşük), VEYA
     2) Mesajda '(Son 6 Ayın En Düşük Fiyatı)' etiketi varsa, VEYA
-    3) Mesajda 'Ortalama fiyatın %40+ altında' açıklaması varsa ya da Ortalama fiyatın >= %40 altındaysa
+    3) Mesajda 'Ortalama fiyatın %40+ altında' açıklaması varsa ya da Ortalama fiyatın >= %40 altındaysa, VEYA
+    4) Fiyat geçmişi bulunamayan ürünlerde (ör. TAZEFIRSAT) kupon kodu veya sepet kampanyası açıklaması (notes) varsa
     True döner.
     """
     ph = res.get("price_history") or {}
@@ -396,6 +397,12 @@ def is_at_or_below_min_price(res: dict) -> bool:
 
     if res.get("is_tagged_lowest") or res.get("is_40pct_below_avg"):
         return True
+
+    # Yöntem 2: Fiyat geçmişi bulunamayan ürünlerde (ör. TAZEFIRSAT) altında kupon/sepet açıklaması varsa kabul et
+    if min_val is None and avg_val is None:
+        if res.get("notes") or res.get("kupon") or res.get("coklu"):
+            return True
+
     return False
 
 
@@ -897,6 +904,34 @@ async def http_get_no_redirect(url: str, httpx_client: httpx.AsyncClient, curl_s
     return resp.status_code, resp.headers, resp.text
 
 
+async def fetch_cross_onual_price_history(
+    fallback_title: str | None,
+    fallback_price: str | None,
+    fallback_store: str | None,
+    client: httpx.AsyncClient,
+    curl_session=None,
+) -> dict | None:
+    """TAZEFIRSAT gibi doğrudan mağaza kısaltması paylaşan kanallardaki ürünün fiyat geçmişini onual.com'dan çapraz sorgular."""
+    if not fallback_title:
+        return None
+    try:
+        prod_url, _ = await find_onual_product_via_translate(
+            fallback_title,
+            client,
+            curl_session,
+            fallback_price=fallback_price,
+            fallback_store=fallback_store,
+        )
+        if not prod_url:
+            return None
+        st, _, html_text = await http_get_no_redirect(prod_url, client, curl_session)
+        if st == 200 and html_text:
+            return extract_price_history(html_text)
+    except Exception as exc:
+        logger.warning("Çapraz fiyat geçmişi sorgu uyarısı: %s", exc)
+    return None
+
+
 async def resolve_discount_link(
     url: str,
     client: httpx.AsyncClient,
@@ -913,6 +948,25 @@ async def resolve_discount_link(
 
     parsed_init = urlparse(current_url)
     init_host = parsed_init.netloc.lower()
+    is_onual_source = any(h in init_host for h in ("onu.al", "zxro.com", "onual.com"))
+
+    # Yöntem 1: TAZEFIRSAT vb. doğrudan mağaza linki içeren mesajlarda arka planda paralel olarak onual.com fiyat geçmişini sorgula
+    cross_history_task = None
+    if not is_onual_source and fallback_title:
+        cross_history_task = asyncio.create_task(
+            fetch_cross_onual_price_history(
+                fallback_title, fallback_price, fallback_store, client, curl_session
+            )
+        )
+
+    async def get_cross_ph() -> dict | None:
+        if cross_history_task is None:
+            return None
+        try:
+            return await cross_history_task
+        except Exception:
+            return None
+
     if init_host in ("onu.al", "www.onu.al"):
         current_url = f"https://zxro.com{parsed_init.path}"
     elif init_host in ("link.amazon", "www.link.amazon"):
@@ -921,6 +975,7 @@ async def resolve_discount_link(
     if "amazon.com.tr" in init_host:
         cleaned = clean_store_url(current_url)
         asin = extract_amazon_asin(cleaned)
+        cross_ph = await get_cross_ph()
         return {
             "input_url": url,
             "title": fallback_title,
@@ -931,6 +986,7 @@ async def resolve_discount_link(
             "notes": fallback_notes or [],
             "campaign_url": None,
             "asin": asin,
+            "price_history": cross_ph,
             "amazon_cart_url": (
                 f"https://www.amazon.com.tr/gp/aws/cart/add.html?ASIN.1={asin}&Quantity.1=1"
                 if asin
@@ -949,6 +1005,7 @@ async def resolve_discount_link(
         if cleaned_candidate != current_url:
             asin = extract_amazon_asin(cleaned_candidate)
             frag_info = parse_fragment_info(fragment)
+            cross_ph = await get_cross_ph()
             return {
                 "input_url": url,
                 "title": fallback_title,
@@ -959,6 +1016,7 @@ async def resolve_discount_link(
                 "notes": fallback_notes or [],
                 "campaign_url": frag_info.get("campaign_url"),
                 "asin": asin,
+                "price_history": cross_ph,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
 
@@ -978,6 +1036,7 @@ async def resolve_discount_link(
             cleaned_final = clean_store_url(current_url)
             asin = extract_amazon_asin(cleaned_final)
             frag_info = parse_fragment_info(fragment)
+            cross_ph = await get_cross_ph()
             return {
                 "input_url": url,
                 "title": fallback_title,
@@ -988,6 +1047,7 @@ async def resolve_discount_link(
                 "notes": fallback_notes or [],
                 "campaign_url": frag_info.get("campaign_url"),
                 "asin": asin,
+                "price_history": cross_ph,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
 
@@ -1101,7 +1161,7 @@ async def resolve_discount_link(
         fiyat = fallback_price
 
     asin = extract_amazon_asin(store_url) if store_url else None
-    price_history = extract_price_history(html_text)
+    price_history = extract_price_history(html_text) or await get_cross_ph()
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     return {
