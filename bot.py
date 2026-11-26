@@ -406,26 +406,8 @@ async def send_via_bot_api(
     caption_html = format_notification_html(res)
     base_api = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-    # 1. Ürün sayfasından çekilen görsel URL'si varsa doğrudan URL ile sendPhoto çağır (çok hızlı)
-    image_url = res.get("image_url")
-    if image_url:
-        try:
-            r = await http_client.post(
-                f"{base_api}/sendPhoto",
-                json={
-                    "chat_id": chat_id,
-                    "photo": image_url,
-                    "caption": caption_html,
-                    "parse_mode": "HTML",
-                },
-                timeout=8.0,
-            )
-            if r.status_code == 200 and r.json().get("ok"):
-                return True
-        except Exception as exc:
-            logger.warning("Bot API URL sendPhoto uyarısı: %s", exc)
-
-    # 2. Kaynak Telegram mesajında fotoğraf varsa (paralel indirilmiş veya anlık indirilecek) Bot API ile gönder
+    # 1. Kaynak Telegram mesajından paralel indirilmiş fotoğraf bellekte hazırsa İLK olarak onu gönder!
+    # (Telegram sunucularının Hepsiburada/Trendyol/N11 Akamai CDN'inden görsel indirmeye çalışırken 1-3 sn takılmasını önler)
     if pre_downloaded_photo or (event_message and getattr(event_message, "photo", None)):
         try:
             photo_bytes = pre_downloaded_photo or await event_message.download_media(bytes)
@@ -438,12 +420,31 @@ async def send_via_bot_api(
                         "parse_mode": "HTML",
                     },
                     files={"photo": ("product.jpg", photo_bytes, "image/jpeg")},
-                    timeout=10.0,
+                    timeout=8.0,
                 )
                 if r.status_code == 200 and r.json().get("ok"):
                     return True
         except Exception as exc:
             logger.warning("Bot API bytes sendPhoto uyarısı: %s", exc)
+
+    # 2. Mesajda fotoğraf yoksa ürün sayfasından çekilen görsel URL'si ile sendPhoto çağır
+    image_url = res.get("image_url")
+    if image_url:
+        try:
+            r = await http_client.post(
+                f"{base_api}/sendPhoto",
+                json={
+                    "chat_id": chat_id,
+                    "photo": image_url,
+                    "caption": caption_html,
+                    "parse_mode": "HTML",
+                },
+                timeout=6.0,
+            )
+            if r.status_code == 200 and r.json().get("ok"):
+                return True
+        except Exception as exc:
+            logger.warning("Bot API URL sendPhoto uyarısı: %s", exc)
 
     # 3. Görsel yoksa veya yüklenemediyse metin mesajı olarak gönder (önizleme kapalı)
     try:
@@ -655,14 +656,27 @@ def to_translate_proxy_url(onual_url: str) -> str:
 
 
 CARD_RE = re.compile(
-    r'<a\s+href="(https://onual-com\.translate\.goog/urun/[^"]+)"[^>]*>(.*?)</a>',
+    r'<a\s+href="((?:https://(?:onual-com\.translate\.goog|onual\.com)/|\./|/)?urun/[^"]+)"[^>]*>(.*?)</a>',
     re.IGNORECASE | re.DOTALL,
 )
 CARD_STORE_RE = re.compile(
     r'class="product-store-logo-badge"\s+title="([^"]+)"',
     re.IGNORECASE,
 )
-SLUG_EXTRACT_RE = re.compile(r"/urun/([a-z0-9-]+?)(?:-p-\d+)?(?:\?|$|#)", re.IGNORECASE)
+SLUG_EXTRACT_RE = re.compile(r"(?:^|/)urun/([a-z0-9-]+?)(?:-p-\d+)?(?:\?|$|#)", re.IGNORECASE)
+
+
+def normalize_onual_candidate_url(raw_cand_url: str) -> tuple[str, str]:
+    """Hem doğrudan onual.com (urun/...) hem de translate.goog aday URL'lerini translate proxy formatına normalize eder."""
+    u = html.unescape(raw_cand_url).strip()
+    frag = urlparse(u).fragment
+    base = u.split("#")[0]
+    p = urlparse(base)
+    path = p.path
+    if not path.startswith("/"):
+        path = "/" + path.lstrip("./")
+    proxy_base = f"https://onual-com.translate.goog{path}?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
+    return proxy_base, frag
 
 
 def pick_best_onual_candidate(
@@ -688,11 +702,12 @@ def pick_best_onual_candidate(
     best_score = -1.0
 
     for m in CARD_RE.finditer(page_html):
-        cand_url = html.unescape(m.group(1))
+        raw_cand_url = m.group(1)
         card_body = m.group(2)
+        proxy_base, frag = normalize_onual_candidate_url(raw_cand_url)
 
-        m_slug = SLUG_EXTRACT_RE.search(cand_url)
-        cand_slug = m_slug.group(1).lower() if m_slug else cand_url.lower()
+        m_slug = SLUG_EXTRACT_RE.search(proxy_base)
+        cand_slug = m_slug.group(1).lower() if m_slug else proxy_base.lower()
         cand_words = set(cand_slug.split("-"))
 
         matched_words = sum(1 for w in target_words if w in cand_words)
@@ -711,14 +726,13 @@ def pick_best_onual_candidate(
             m_st = CARD_STORE_RE.search(card_body)
             if m_st:
                 card_store = slugify_tr(html.unescape(m_st.group(1)))
-                if card_store and fallback_store in card_store or card_store in fallback_store:
+                if card_store and (fallback_store in card_store or card_store in fallback_store):
                     score += 250.0
                 elif card_store:
                     # Farklı mağaza ise bu adayı ele
                     continue
 
         # Fiyat kontrolü (#fiyat=305 ile mesajdaki 305 TL eşleşiyorsa büyük puan ver)
-        frag = urlparse(cand_url).fragment
         frag_qs = parse_qs(frag)
         cand_fiyat_list = frag_qs.get("fiyat")
         if target_price_val is not None and cand_fiyat_list:
@@ -728,7 +742,7 @@ def pick_best_onual_candidate(
 
         if score > best_score:
             best_score = score
-            best_url = cand_url.split("#")[0]
+            best_url = proxy_base
             best_frag = frag
 
     return best_url, best_frag, best_score
@@ -742,8 +756,9 @@ async def find_onual_product_via_translate(
     fallback_store: str | None = None,
 ) -> tuple[str | None, str]:
     """
-    Bulut sunucularda (Render/Koyeb) zxro.com 403 verdiğinde ürün başlığı, fiyat ve mağaza bilgisinden
-    onual-com.translate.goog (önbelleksiz anasayfa + arama?parca=1 paralel) üzerinden gerçek ürün sayfasını bulur.
+    Bulut sunucularda (Render/Koyeb) zxro.com 403 verdiğinde:
+    1) Önce anasayfayı (~200-400 ms) kontrol eder ve bulduğu an arama sorgusunu (~2.5 sn) beklemeden ANINDA döner!
+    2) Sadece anasayfada yoksa (onual_ekstra ürünleri) arka planda başlatılmış arama sonucunu kullanır.
     """
     if not fallback_title:
         return None, ""
@@ -752,7 +767,7 @@ async def find_onual_product_via_translate(
     if not target_slug:
         return None, ""
 
-    words = [w for w in target_slug.split("-") if w][:8]
+    words = [w for w in target_slug.split("-") if w][:6]
     q_str = " ".join(words)
 
     for attempt in range(2):
@@ -763,49 +778,49 @@ async def find_onual_product_via_translate(
             "&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
         )
 
-        # Anasayfa ve arama sorgusunu sırayla beklemek yerine aynı anda (paralel) çalıştır
-        home_res, search_res = await asyncio.gather(
-            http_get_no_redirect(home_url, httpx_client, curl_session),
-            http_get_no_redirect(search_url, httpx_client, curl_session),
-            return_exceptions=True,
-        )
-
-        home_u, home_f, home_sc = None, "", -1.0
-        if not isinstance(home_res, Exception):
-            st, _, home_html = home_res
+        # Arama sorgusunu arka planda başlat ama anasayfayı (~400ms) İLK olarak bekle;
+        # anasayfada bulunduğu anda 2.5 saniyelik arama sorgusunu iptal edip anında dön!
+        search_task = asyncio.create_task(http_get_no_redirect(search_url, httpx_client, curl_session))
+        home_html = ""
+        try:
+            st, _, home_html = await http_get_no_redirect(home_url, httpx_client, curl_session)
             if st == 200 and home_html:
                 home_u, home_f, home_sc = pick_best_onual_candidate(
                     home_html, target_slug, fallback_price, fallback_store
                 )
+                if home_u and home_sc >= 70.0:
+                    search_task.cancel()
+                    return home_u, home_f
+        except Exception as exc:
+            logger.warning("Translate anasayfa arama uyarısı: %s", exc)
 
-        if home_u and home_sc >= 70.0:
-            return home_u, home_f
-
-        if not isinstance(search_res, Exception):
-            st, _, search_html = search_res
+        # Anasayfada bulunamadıysa (onual_ekstra ürünü), zaten arka planda çalışmakta olan arama sonucunu al
+        try:
+            st, _, search_html = await search_task
             if st == 200 and search_html:
                 search_u, search_f, search_sc = pick_best_onual_candidate(
                     search_html, target_slug, fallback_price, fallback_store
                 )
                 if search_u and search_sc >= 50.0:
-                    # Eğer aynı ürün ID'si (-p-XXXX) anasayfada da varsa anasayfadaki zengin fragment'ı (#link_h, #kupon vb.) al
                     m_pid = re.search(r"(-p-\d+)", search_u)
-                    if m_pid and not isinstance(home_res, Exception) and home_res[2]:
+                    if m_pid and home_html:
                         pid_str = m_pid.group(1)
                         m_home_link = re.search(
-                            rf'href="(https://onual-com\.translate\.goog/urun/[^"]*{re.escape(pid_str)}[^"]*)"',
-                            home_res[2],
+                            rf'href="([^"]*urun/[^"]*{re.escape(pid_str)}[^"]*)"',
+                            home_html,
                         )
                         if m_home_link:
-                            full_home_cand = html.unescape(m_home_link.group(1))
-                            h_frag = urlparse(full_home_cand).fragment
+                            _, h_frag = normalize_onual_candidate_url(m_home_link.group(1))
                             if h_frag:
                                 search_f = h_frag
                     return search_u, search_f
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning("Translate parca=1 arama uyarısı: %s", exc)
 
-        # İlk denemede bulunamadıysa (onual.com veritabanına yeni yazılıyor olabilir) 0.6 sn bekleyip 1 kez daha dene
         if attempt == 0:
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(0.5)
 
     return None, ""
 
@@ -1156,25 +1171,14 @@ def format_notification_message(res: dict) -> str:
 
 
 async def warmup_connections(http_client: httpx.AsyncClient, curl_session=None):
-    """Translate proxy ve Telegram Bot API ile HTTP/2 & TLS oturumlarını sürekli sıcak tutar (0 ms handshake)."""
+    """Telegram Bot API ile HTTP/2 & TLS oturumunu sürekli sıcak tutar (0 ms handshake)."""
     tg_ping_url = f"https://api.telegram.org/bot{BOT_TOKEN}/getMe" if BOT_TOKEN else "https://api.telegram.org"
     while True:
         try:
-            tasks = [
-                http_client.get(tg_ping_url),
-                http_client.head("https://publicis.link/"),
-            ]
-            if curl_session is not None:
-                tasks.append(
-                    curl_session.head(
-                        "https://onual-com.translate.goog/?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
-                        timeout=5.0,
-                    )
-                )
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await http_client.get(tg_ping_url)
         except Exception:
             pass
-        await asyncio.sleep(40)
+        await asyncio.sleep(45)
 
 
 async def run_bot(auth_only: bool = False):
