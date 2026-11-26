@@ -220,6 +220,10 @@ MSG_COKLU_RE = re.compile(
 COUPON_IN_NOTE_RE = re.compile(
     r"\b([A-Z0-9]{4,20})\b(?=\s+(?:indirim\s+)?(?:kupon|kod))",
 )
+AVG_DISCOUNT_PCT_RE = re.compile(
+    r"ortalama\s+fiyatın\s*%\s*(\d+)\s*altında",
+    re.IGNORECASE,
+)
 
 # #link_x=... kampanya kısaltmaları (onual.com product.js içindeki tablo)
 CAMPAIGN_LINK_CONFIGS = {
@@ -365,7 +369,13 @@ def parse_price_value(val: str | int | float | None) -> float | None:
 
 
 def is_at_or_below_min_price(res: dict) -> bool:
-    """Ürünün güncel fiyatı (veya çoklu alım birim fiyatı), geçmiş en düşük fiyata eşit veya altındaysa True döner."""
+    """
+    Ürünün güncel fiyatı (veya çoklu alım birim fiyatı):
+    1) Geçmiş en düşük fiyata eşit veya altındaysa (Fiyat <= En Düşük), VEYA
+    2) Mesajda '(Son 6 Ayın En Düşük Fiyatı)' etiketi varsa, VEYA
+    3) Mesajda 'Ortalama fiyatın %40+ altında' açıklaması varsa ya da Ortalama fiyatın >= %40 altındaysa
+    True döner.
+    """
     ph = res.get("price_history") or {}
     cur_val = parse_price_value(res.get("fiyat"))
     if res.get("coklu"):
@@ -376,9 +386,15 @@ def is_at_or_below_min_price(res: dict) -> bool:
                 cur_val = coklu_val
 
     min_val = parse_price_value(ph.get("min"))
-    if cur_val is not None and min_val is not None:
-        return cur_val <= min_val
-    if res.get("is_tagged_lowest"):
+    if cur_val is not None and min_val is not None and cur_val <= min_val:
+        return True
+
+    avg_val = parse_price_value(ph.get("avg"))
+    if cur_val is not None and avg_val is not None and avg_val > 0:
+        if ((avg_val - cur_val) / avg_val) >= 0.395:
+            return True
+
+    if res.get("is_tagged_lowest") or res.get("is_40pct_below_avg"):
         return True
     return False
 
@@ -1324,6 +1340,8 @@ async def run_bot(auth_only: bool = False):
                             pre_downloaded_photo = None
 
                     is_tagged_lowest = "en düşük fiyat" in raw_txt.lower()
+                    m_avg_pct = AVG_DISCOUNT_PCT_RE.search(raw_txt)
+                    is_40pct_below_avg = bool(m_avg_pct and int(m_avg_pct.group(1)) >= 40)
 
                     for u, res in zip(urls, results):
                         if isinstance(res, Exception):
@@ -1335,6 +1353,7 @@ async def run_bot(auth_only: bool = False):
                             continue
 
                         res["is_tagged_lowest"] = is_tagged_lowest
+                        res["is_40pct_below_avg"] = is_40pct_below_avg
 
                         # Sadece En Düşük fiyata eşit veya altındaki fırsatları kanala gönder
                         if not is_at_or_below_min_price(res):
