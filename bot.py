@@ -387,8 +387,7 @@ def format_notification_html(res: dict) -> str:
     """Telegram Bot API (HTML modu) için kompakt mesaj formatı."""
     lines: list[str] = []
     title = html.escape(res.get("title") or "İndirim Fırsatı")
-    fire_prefix = "🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥" if is_at_or_below_min_price(res) else "🔥"
-    lines.append(f"{fire_prefix} <b>{title}</b>")
+    lines.append(f"🔥 <b>{title}</b>")
 
     if res.get("fiyat"):
         price_str = str(res["fiyat"]).strip()
@@ -711,6 +710,9 @@ def normalize_onual_candidate_url(raw_cand_url: str) -> tuple[str, str]:
     return proxy_base, frag
 
 
+UNIT_STOP_WORDS = {"li", "lu", "lik", "luk", "adet", "pk", "paket", "gr", "kg", "ml", "lt", "cm", "mm", "inc", "tl"}
+
+
 def pick_best_onual_candidate(
     page_html: str,
     target_slug: str,
@@ -718,16 +720,25 @@ def pick_best_onual_candidate(
     fallback_store: str | None = None,
 ) -> tuple[str | None, str, float]:
     """
-    Sayfadaki tüm ürün kartlarını başlık kelime örtüşmesi, fiyat eşleşmesi ve mağaza (Amazon/Hepsiburada vb.)
-    bilgisine göre puanlayarak yanlış/benzer ürün seçilmesini %100 engeller.
+    Sayfadaki tüm ürün kartlarını marka/ilk kelime zorunluluğu, anlamlı kelime örtüşmesi,
+    fiyat eşleşmesi ve mağaza bilgisine göre puanlayarak yanlış ürün seçilmesini %100 engeller.
     """
     if not page_html or not target_slug:
         return None, "", 0.0
 
-    target_words = [w for w in target_slug.split("-") if w]
-    if not target_words:
+    raw_words = [w for w in target_slug.split("-") if w]
+    if not raw_words:
         return None, "", 0.0
 
+    # Tek haneli sayıları ('2', '4') ve birim eklerini ('li', 'lu', 'gr', 'ml') filtreleyip tekilleştir
+    meaningful_words: list[str] = []
+    for w in raw_words:
+        if len(w) >= 2 and not w.isdigit() and w not in UNIT_STOP_WORDS and w not in meaningful_words:
+            meaningful_words.append(w)
+    if not meaningful_words:
+        meaningful_words = list(dict.fromkeys(raw_words))
+
+    brand_word = meaningful_words[0]
     target_price_val = parse_price_value(fallback_price)
     best_url: str | None = None
     best_frag = ""
@@ -742,25 +753,30 @@ def pick_best_onual_candidate(
         cand_slug = m_slug.group(1).lower() if m_slug else proxy_base.lower()
         cand_words = set(cand_slug.split("-"))
 
-        matched_words = sum(1 for w in target_words if w in cand_words)
-        overlap_ratio = matched_words / len(target_words)
+        # 1. İlk anlamlı kelime (Marka/Ürün adı, örn. 'selpak', 'solo', 'delly') adayda YOKSA kesinlikle atla!
+        if brand_word not in cand_words and brand_word not in cand_slug:
+            continue
+
+        matched_words = sum(1 for w in meaningful_words if w in cand_words or w in cand_slug)
+        overlap_ratio = matched_words / len(meaningful_words)
 
         score = 0.0
         if cand_slug == target_slug or target_slug in cand_slug:
             score += 1000.0
-        elif overlap_ratio < 0.35:
+        elif overlap_ratio < 0.6:
+            # Anlamlı kelimelerin en az %60'ı uyuşmuyorsa kesinlikle atla
             continue
         score += overlap_ratio * 100.0
 
-        # Mağaza kontrolü (mesajda Hepsiburada yazarken Hepsiburada kartına yüksek puan ver, farklıysa puan kır)
+        # Mağaza kontrolü
         if fallback_store:
             m_st = CARD_STORE_RE.search(card_body)
             if m_st:
                 card_store = slugify_tr(html.unescape(m_st.group(1)))
                 if card_store and (fallback_store in card_store or card_store in fallback_store):
-                    score += 250.0
+                    score += 200.0
                 elif card_store:
-                    score -= 200.0
+                    score -= 300.0
 
         # Fiyat kontrolü (#fiyat=305 ile mesajdaki 305 TL eşleşiyorsa büyük puan ver)
         frag_qs = parse_qs(frag)
@@ -787,8 +803,7 @@ async def find_onual_product_via_translate(
 ) -> tuple[str | None, str]:
     """
     Bulut sunucularda (Render/Koyeb) zxro.com 403 verdiğinde:
-    1) Önce anasayfayı kontrol eder (Google Translate 429 limitine takılmamak için _cb olmadan,
-       ve gerekirse doğrudan onual.com Cloudflare Edge Cache üzerinden).
+    1) Önce anasayfayı (live=1&t=ts ile taze olarak) kontrol eder.
     2) Sadece anasayfada yoksa (onual_ekstra ürünleri) /arama?q=...&parca=1 uç noktasında arar.
     """
     if not fallback_title:
@@ -798,13 +813,14 @@ async def find_onual_product_via_translate(
     if not target_slug:
         return None, ""
 
-    # 1. Önce onual-com.translate.goog anasayfasında ara (yerel çalışmada doğrudan onual.com/ yedeğiyle)
+    ts = int(time.time())
+    # 1. Önce onual-com.translate.goog anasayfasında (onual.com'un kendi live=1&t=... parametresiyle taze) ara
     home_candidates = (
-        ("https://onual-com.translate.goog/?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",)
+        (f"https://onual-com.translate.goog/?live=1&t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",)
         if ZXRO_CLOUDFLARE_BLOCKED
         else (
-            "https://onual.com/",
-            "https://onual-com.translate.goog/?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
+            f"https://onual.com/?live=1&t={ts}",
+            f"https://onual-com.translate.goog/?live=1&t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
         )
     )
     for home_url in home_candidates:
@@ -814,7 +830,7 @@ async def find_onual_product_via_translate(
                 home_u, home_f, home_sc = pick_best_onual_candidate(
                     home_html, target_slug, fallback_price, fallback_store
                 )
-                if home_u and home_sc >= 50.0:
+                if home_u and home_sc >= 60.0:
                     return home_u, home_f
         except Exception as exc:
             logger.warning("Anasayfa arama uyarısı (%s): %s", home_url, exc)
@@ -832,7 +848,7 @@ async def find_onual_product_via_translate(
             search_u, search_f, search_sc = pick_best_onual_candidate(
                 search_html, target_slug, fallback_price, fallback_store
             )
-            if search_u and search_sc >= 35.0:
+            if search_u and search_sc >= 60.0:
                 return search_u, search_f
     except Exception as exc:
         logger.warning("Translate parca=1 arama uyarısı: %s", exc)
@@ -1144,8 +1160,7 @@ def extract_candidate_urls(event) -> list[str]:
 def format_notification_message(res: dict) -> str:
     lines: list[str] = []
     title = res.get("title") or "İndirim Fırsatı"
-    fire_prefix = "🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥" if is_at_or_below_min_price(res) else "🔥"
-    lines.append(f"{fire_prefix} **{title}**")
+    lines.append(f"🔥 **{title}**")
 
     if res.get("fiyat"):
         price_str = str(res["fiyat"]).strip()
