@@ -188,6 +188,9 @@ MSG_PRICE_RE = re.compile(
     r"(?:🏷️|💳|💰|Fiyat[:\s]*)\s*([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?\s*TL)",
     re.IGNORECASE,
 )
+COUPON_IN_NOTE_RE = re.compile(
+    r"\b([A-Z0-9]{4,20})\b(?=\s+(?:indirim\s+)?(?:kupon|kod))",
+)
 
 # #link_x=... kampanya kısaltmaları (onual.com product.js içindeki tablo)
 CAMPAIGN_LINK_CONFIGS = {
@@ -296,11 +299,43 @@ async def ensure_bot_is_channel_admin(client: TelegramClient, target_entity, htt
         logger.info("Bot yönetici kontrolü bilgisi: %s", exc)
 
 
+def parse_price_value(val: str | int | float | None) -> float | None:
+    """Türkçe fiyat metnini (ör. '1.073 TL', '735', '1.250,50 TL') karşılaştırma için float değere çevirir."""
+    if val is None:
+        return None
+    s = re.sub(r"[^\d.,]", "", str(val)).strip()
+    if not s:
+        return None
+    if "." in s and "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "." in s:
+        if re.match(r"^\d{1,3}(\.\d{3})+$", s):
+            s = s.replace(".", "")
+    elif "," in s:
+        if re.match(r"^\d{1,3}(,\d{3})+$", s):
+            s = s.replace(",", "")
+        else:
+            s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def is_below_min_price(res: dict) -> bool:
+    """Ürünün güncel fiyatı, geçmiş en düşük fiyatın (En Düşük) altındaysa True döner."""
+    ph = res.get("price_history") or {}
+    cur_val = parse_price_value(res.get("fiyat"))
+    min_val = parse_price_value(ph.get("min"))
+    return cur_val is not None and min_val is not None and cur_val < min_val
+
+
 def format_notification_html(res: dict) -> str:
     """Telegram Bot API (HTML modu) için kompakt mesaj formatı."""
     lines: list[str] = []
     title = html.escape(res.get("title") or "İndirim Fırsatı")
-    lines.append(f"🔥 <b>{title}</b>")
+    fire_prefix = "🔥🔥🔥🔥🔥" if is_below_min_price(res) else "🔥"
+    lines.append(f"{fire_prefix} <b>{title}</b>")
 
     if res.get("fiyat"):
         price_str = str(res["fiyat"]).strip()
@@ -324,6 +359,11 @@ def format_notification_html(res: dict) -> str:
         parts = str(res["coklu"]).split("-")
         if len(parts) == 2:
             lines.append(f"📦 <b>Çoklu Alım: {html.escape(parts[0])} adetx{html.escape(parts[1])} TL</b>")
+
+    for note in res.get("notes") or []:
+        escaped_note = html.escape(str(note))
+        escaped_note = COUPON_IN_NOTE_RE.sub(r"<code>\1</code>", escaped_note)
+        lines.append(escaped_note)
 
     if res.get("store_url"):
         lines.append(f"🛍️ {html.escape(res['store_url'])}")
@@ -517,10 +557,36 @@ def extract_price_history(html_text: str) -> dict | None:
     }
 
 
-def extract_message_context(msg_text: str) -> tuple[str | None, str | None]:
-    """Telegram mesaj metninden ürün başlığını ve fiyat bilgisini yedek olarak ayıklar."""
+def extract_message_notes(msg_text: str) -> list[str]:
+    """Telegram mesajında fiyatın altında yer alan kupon, sepete adet ekleme vb. açıklama satırlarını ayıklar."""
     if not msg_text:
-        return None, None
+        return []
+    lines = [re.sub(r"\s+", " ", line).strip() for line in msg_text.splitlines() if line.strip()]
+    notes: list[str] = []
+    after_price = False
+    for line in lines[1:]:
+        if any(line.startswith(p) for p in ("🛍", "👉", "📣", "📂", "🔗", "💬", "📌")):
+            if after_price:
+                break
+            continue
+        lower_line = line.lower()
+        if any(
+            k in lower_line
+            for k in ("firsata git", "fırsata git", "tazefirsat.com", "http://", "https://", "tanıtım")
+        ):
+            continue
+        if re.match(r"^(?:🏷️|💳|💰|Fiyat[:\s]*)\s*[0-9]", line, re.IGNORECASE):
+            after_price = True
+            continue
+        if line.startswith(("⚡", "⚠", "🎟", "ℹ️", "💡")) or after_price:
+            notes.append(line)
+    return notes
+
+
+def extract_message_context(msg_text: str) -> tuple[str | None, str | None, list[str]]:
+    """Telegram mesaj metninden ürün başlığını, fiyat bilgisini ve ek açıklama satırlarını ayıklar."""
+    if not msg_text:
+        return None, None, []
     lines = [line.strip() for line in msg_text.splitlines() if line.strip()]
     fallback_title = None
     if lines:
@@ -533,7 +599,8 @@ def extract_message_context(msg_text: str) -> tuple[str | None, str | None]:
     if m_price:
         fallback_price = m_price.group(1).strip()
 
-    return fallback_title, fallback_price
+    fallback_notes = extract_message_notes(msg_text)
+    return fallback_title, fallback_price, fallback_notes
 
 
 def slugify_tr(text: str) -> str:
@@ -629,6 +696,7 @@ async def resolve_discount_link(
     client: httpx.AsyncClient,
     fallback_title: str | None = None,
     fallback_price: str | None = None,
+    fallback_notes: list[str] | None = None,
     curl_session=None,
 ) -> dict:
     t0 = time.perf_counter()
@@ -652,6 +720,7 @@ async def resolve_discount_link(
             "fiyat": fallback_price,
             "kupon": None,
             "coklu": None,
+            "notes": fallback_notes or [],
             "campaign_url": None,
             "asin": asin,
             "amazon_cart_url": (
@@ -678,6 +747,7 @@ async def resolve_discount_link(
                 "fiyat": frag_info.get("fiyat") or fallback_price,
                 "kupon": frag_info.get("kupon"),
                 "coklu": frag_info.get("coklu"),
+                "notes": fallback_notes or [],
                 "campaign_url": frag_info.get("campaign_url"),
                 "asin": asin,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
@@ -706,6 +776,7 @@ async def resolve_discount_link(
                 "fiyat": frag_info.get("fiyat") or fallback_price,
                 "kupon": frag_info.get("kupon"),
                 "coklu": frag_info.get("coklu"),
+                "notes": fallback_notes or [],
                 "campaign_url": frag_info.get("campaign_url"),
                 "asin": asin,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
@@ -805,6 +876,7 @@ async def resolve_discount_link(
         "fiyat": fiyat,
         "kupon": frag_info.get("kupon"),
         "coklu": frag_info.get("coklu"),
+        "notes": fallback_notes or [],
         "campaign_url": frag_info.get("campaign_url"),
         "asin": asin,
         "price_history": price_history,
@@ -872,7 +944,8 @@ def extract_candidate_urls(event) -> list[str]:
 def format_notification_message(res: dict) -> str:
     lines: list[str] = []
     title = res.get("title") or "İndirim Fırsatı"
-    lines.append(f"🔥 **{title}**")
+    fire_prefix = "🔥🔥🔥🔥🔥" if is_below_min_price(res) else "🔥"
+    lines.append(f"{fire_prefix} **{title}**")
 
     if res.get("fiyat"):
         price_str = str(res["fiyat"]).strip()
@@ -896,6 +969,10 @@ def format_notification_message(res: dict) -> str:
         parts = res["coklu"].split("-")
         if len(parts) == 2:
             lines.append(f"📦 **Çoklu Alım: {parts[0]} adetx{parts[1]} TL**")
+
+    for note in res.get("notes") or []:
+        md_note = COUPON_IN_NOTE_RE.sub(r"`\1`", str(note))
+        lines.append(md_note)
 
     if res.get("store_url"):
         lines.append(f"🛍️ {res['store_url']}")
@@ -999,11 +1076,18 @@ async def run_bot(auth_only: bool = False):
                     if not urls:
                         return
 
-                    fallback_title, fallback_price = extract_message_context(raw_txt)
+                    fallback_title, fallback_price, fallback_notes = extract_message_context(raw_txt)
                     logger.info("Yeni mesajda %d adet tekil link yakalandı: %s", len(urls), urls)
 
                     tasks = [
-                        resolve_discount_link(u, http_client, fallback_title, fallback_price, curl_session=curl_session)
+                        resolve_discount_link(
+                            u,
+                            http_client,
+                            fallback_title,
+                            fallback_price,
+                            fallback_notes=fallback_notes,
+                            curl_session=curl_session,
+                        )
                         for u in urls
                     ]
                     results = await asyncio.gather(*tasks, return_exceptions=True)
