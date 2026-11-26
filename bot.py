@@ -364,19 +364,30 @@ def parse_price_value(val: str | int | float | None) -> float | None:
         return None
 
 
-def is_below_min_price(res: dict) -> bool:
-    """Ürünün güncel fiyatı, geçmiş en düşük fiyatın (En Düşük) altındaysa True döner."""
+def is_at_or_below_min_price(res: dict) -> bool:
+    """Ürünün güncel fiyatı (veya çoklu alım birim fiyatı), geçmiş en düşük fiyata eşit veya altındaysa True döner."""
     ph = res.get("price_history") or {}
     cur_val = parse_price_value(res.get("fiyat"))
+    if res.get("coklu"):
+        parts = str(res["coklu"]).split("-")
+        if len(parts) == 2:
+            coklu_val = parse_price_value(parts[1])
+            if coklu_val is not None and (cur_val is None or coklu_val < cur_val):
+                cur_val = coklu_val
+
     min_val = parse_price_value(ph.get("min"))
-    return cur_val is not None and min_val is not None and cur_val < min_val
+    if cur_val is not None and min_val is not None:
+        return cur_val <= min_val
+    if res.get("is_tagged_lowest"):
+        return True
+    return False
 
 
 def format_notification_html(res: dict) -> str:
     """Telegram Bot API (HTML modu) için kompakt mesaj formatı."""
     lines: list[str] = []
     title = html.escape(res.get("title") or "İndirim Fırsatı")
-    fire_prefix = "🔥🔥🔥🔥🔥" if is_below_min_price(res) else "🔥"
+    fire_prefix = "🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥" if is_at_or_below_min_price(res) else "🔥"
     lines.append(f"{fire_prefix} <b>{title}</b>")
 
     if res.get("fiyat"):
@@ -787,12 +798,16 @@ async def find_onual_product_via_translate(
     if not target_slug:
         return None, ""
 
-    # 1. Önce doğrudan onual.com/ (Cloudflare Edge Cache - ~200ms ve 0 Translate kotası),
-    # 403 verirse veya bulunamazsa onual-com.translate.goog anasayfasında ara
-    for home_url in (
-        "https://onual.com/",
-        "https://onual-com.translate.goog/?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
-    ):
+    # 1. Önce onual-com.translate.goog anasayfasında ara (yerel çalışmada doğrudan onual.com/ yedeğiyle)
+    home_candidates = (
+        ("https://onual-com.translate.goog/?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",)
+        if ZXRO_CLOUDFLARE_BLOCKED
+        else (
+            "https://onual.com/",
+            "https://onual-com.translate.goog/?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
+        )
+    )
+    for home_url in home_candidates:
         try:
             st, _, home_html = await http_get_no_redirect(home_url, httpx_client, curl_session)
             if st == 200 and home_html:
@@ -804,10 +819,10 @@ async def find_onual_product_via_translate(
         except Exception as exc:
             logger.warning("Anasayfa arama uyarısı (%s): %s", home_url, exc)
 
-    # 2. Anasayfada yoksa (ör. onual_ekstra ürünleri) /arama?q=...&parca=1 uç noktasında ara
+    # 2. Anasayfada yoksa (ör. onual_ekstra ürünleri) Türkçe karakterli orijinal kelimelerle /arama?q=...&parca=1 uç noktasında ara
     try:
-        words = [w for w in target_slug.split("-") if w][:7]
-        q_str = " ".join(words)
+        tr_words = re.findall(r"[A-Za-z0-9çğıöşüÇĞİÖŞÜ]+", fallback_title)[:7]
+        q_str = " ".join(tr_words) if tr_words else " ".join(target_slug.split("-")[:7])
         search_url = (
             f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1"
             "&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
@@ -1109,16 +1124,11 @@ def extract_candidate_urls(event) -> list[str]:
     for m in URL_REGEX.finditer(text):
         add_url(m.group(0))
 
-    # 2. Gizli/formatlı link entity'leri
+    # 2. Gizli/formatlı link entity'leri (açık metin URL'leri zaten 1. adımda URL_REGEX ile hatasız çekiliyor)
     if event.message and event.message.entities:
         for ent in event.message.entities:
-            ent_url = None
-            if isinstance(ent, MessageEntityTextUrl):
-                ent_url = ent.url
-            elif isinstance(ent, MessageEntityUrl):
-                ent_url = text[ent.offset : ent.offset + ent.length]
-            if ent_url:
-                add_url(ent_url)
+            if isinstance(ent, MessageEntityTextUrl) and ent.url:
+                add_url(ent.url)
 
     # 3. Mesaj altı inline butonlardaki URL'ler
     if event.message and event.message.buttons:
@@ -1134,7 +1144,7 @@ def extract_candidate_urls(event) -> list[str]:
 def format_notification_message(res: dict) -> str:
     lines: list[str] = []
     title = res.get("title") or "İndirim Fırsatı"
-    fire_prefix = "🔥🔥🔥🔥🔥" if is_below_min_price(res) else "🔥"
+    fire_prefix = "🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥" if is_at_or_below_min_price(res) else "🔥"
     lines.append(f"{fire_prefix} **{title}**")
 
     if res.get("fiyat"):
@@ -1298,6 +1308,8 @@ async def run_bot(auth_only: bool = False):
                         except Exception:
                             pre_downloaded_photo = None
 
+                    is_tagged_lowest = "en düşük fiyat" in raw_txt.lower()
+
                     for u, res in zip(urls, results):
                         if isinstance(res, Exception):
                             logger.error("Link çözülürken hata (%s): %s", u, res)
@@ -1305,6 +1317,19 @@ async def run_bot(auth_only: bool = False):
                         store_url = res.get("store_url")
                         if not store_url:
                             logger.warning("Mağaza linki bulunamadı (%s)", u)
+                            continue
+
+                        res["is_tagged_lowest"] = is_tagged_lowest
+
+                        # Sadece En Düşük fiyata eşit veya altındaki fırsatları kanala gönder
+                        if not is_at_or_below_min_price(res):
+                            ph = res.get("price_history") or {}
+                            logger.info(
+                                "En düşük fiyat filtresine takıldı (Fiyat: %s, En Düşük: %s): %s",
+                                res.get("fiyat"),
+                                ph.get("min"),
+                                store_url,
+                            )
                             continue
 
                         # Aynı ürün/mağaza linkinin veya ASIN'in kısa süre içinde tekrar atılmasını engelle
