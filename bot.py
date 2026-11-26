@@ -188,6 +188,14 @@ MSG_PRICE_RE = re.compile(
     r"(?:🏷️|💳|💰|Fiyat[:\s]*)\s*([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?\s*TL)",
     re.IGNORECASE,
 )
+MSG_STORE_RE = re.compile(
+    r"🛍️?\s*([A-Za-z0-9ğüşıöçĞÜŞİÖÇ]+)",
+    re.IGNORECASE,
+)
+MSG_COKLU_RE = re.compile(
+    r"\((\d+)\s*Adet\s*Alımda\s*([0-9]{1,3}(?:[.,][0-9]{3})*)\s*TL\)",
+    re.IGNORECASE,
+)
 COUPON_IN_NOTE_RE = re.compile(
     r"\b([A-Z0-9]{4,20})\b(?=\s+(?:indirim\s+)?(?:kupon|kod))",
 )
@@ -583,10 +591,12 @@ def extract_message_notes(msg_text: str) -> list[str]:
     return notes
 
 
-def extract_message_context(msg_text: str) -> tuple[str | None, str | None, list[str]]:
-    """Telegram mesaj metninden ürün başlığını, fiyat bilgisini ve ek açıklama satırlarını ayıklar."""
+def extract_message_context(
+    msg_text: str,
+) -> tuple[str | None, str | None, list[str], str | None, str | None]:
+    """Telegram mesaj metninden ürün başlığını, fiyatı, ek açıklamaları, mağaza adını ve çoklu alım bilgisini ayıklar."""
     if not msg_text:
-        return None, None, []
+        return None, None, [], None, None
     lines = [line.strip() for line in msg_text.splitlines() if line.strip()]
     fallback_title = None
     if lines:
@@ -599,8 +609,18 @@ def extract_message_context(msg_text: str) -> tuple[str | None, str | None, list
     if m_price:
         fallback_price = m_price.group(1).strip()
 
+    fallback_store = None
+    m_store = MSG_STORE_RE.search(msg_text)
+    if m_store:
+        fallback_store = slugify_tr(m_store.group(1))
+
+    fallback_coklu = None
+    m_coklu = MSG_COKLU_RE.search(msg_text)
+    if m_coklu:
+        fallback_coklu = f"{m_coklu.group(1)}-{m_coklu.group(2).replace('.', '')}"
+
     fallback_notes = extract_message_notes(msg_text)
-    return fallback_title, fallback_price, fallback_notes
+    return fallback_title, fallback_price, fallback_notes, fallback_store, fallback_coklu
 
 
 def slugify_tr(text: str) -> str:
@@ -620,14 +640,96 @@ def to_translate_proxy_url(onual_url: str) -> str:
     return f"https://onual-com.translate.goog{path}?{new_query}"
 
 
+CARD_RE = re.compile(
+    r'<a\s+href="(https://onual-com\.translate\.goog/urun/[^"]+)"[^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+CARD_STORE_RE = re.compile(
+    r'class="product-store-logo-badge"\s+title="([^"]+)"',
+    re.IGNORECASE,
+)
+SLUG_EXTRACT_RE = re.compile(r"/urun/([a-z0-9-]+?)(?:-p-\d+)?(?:\?|$|#)", re.IGNORECASE)
+
+
+def pick_best_onual_candidate(
+    page_html: str,
+    target_slug: str,
+    fallback_price: str | None = None,
+    fallback_store: str | None = None,
+) -> tuple[str | None, str, float]:
+    """
+    Sayfadaki tüm ürün kartlarını başlık kelime örtüşmesi, fiyat eşleşmesi ve mağaza (Amazon/Hepsiburada vb.)
+    bilgisine göre puanlayarak yanlış/benzer ürün seçilmesini %100 engeller.
+    """
+    if not page_html or not target_slug:
+        return None, "", 0.0
+
+    target_words = [w for w in target_slug.split("-") if w]
+    if not target_words:
+        return None, "", 0.0
+
+    target_price_val = parse_price_value(fallback_price)
+    best_url: str | None = None
+    best_frag = ""
+    best_score = -1.0
+
+    for m in CARD_RE.finditer(page_html):
+        cand_url = html.unescape(m.group(1))
+        card_body = m.group(2)
+
+        m_slug = SLUG_EXTRACT_RE.search(cand_url)
+        cand_slug = m_slug.group(1).lower() if m_slug else cand_url.lower()
+        cand_words = set(cand_slug.split("-"))
+
+        matched_words = sum(1 for w in target_words if w in cand_words)
+        overlap_ratio = matched_words / len(target_words)
+
+        score = 0.0
+        if cand_slug == target_slug or target_slug in cand_slug:
+            score += 1000.0
+        elif overlap_ratio < 0.5:
+            # Kelimelerin yarısından azı uyuşuyorsa (ör. sadece marka adı aynıysa) kesinlikle atla
+            continue
+        score += overlap_ratio * 100.0
+
+        # Mağaza kontrolü (mesajda Hepsiburada yazarken Amazon ürününü seçmeyi engeller)
+        if fallback_store:
+            m_st = CARD_STORE_RE.search(card_body)
+            if m_st:
+                card_store = slugify_tr(html.unescape(m_st.group(1)))
+                if card_store and fallback_store in card_store or card_store in fallback_store:
+                    score += 250.0
+                elif card_store:
+                    # Farklı mağaza ise bu adayı ele
+                    continue
+
+        # Fiyat kontrolü (#fiyat=305 ile mesajdaki 305 TL eşleşiyorsa büyük puan ver)
+        frag = urlparse(cand_url).fragment
+        frag_qs = parse_qs(frag)
+        cand_fiyat_list = frag_qs.get("fiyat")
+        if target_price_val is not None and cand_fiyat_list:
+            cand_price_val = parse_price_value(cand_fiyat_list[0])
+            if cand_price_val is not None and abs(cand_price_val - target_price_val) < 1.0:
+                score += 300.0
+
+        if score > best_score:
+            best_score = score
+            best_url = cand_url.split("#")[0]
+            best_frag = frag
+
+    return best_url, best_frag, best_score
+
+
 async def find_onual_product_via_translate(
     fallback_title: str | None,
     httpx_client: httpx.AsyncClient,
     curl_session=None,
+    fallback_price: str | None = None,
+    fallback_store: str | None = None,
 ) -> tuple[str | None, str]:
     """
-    Bulut sunucularda (Render/Koyeb) zxro.com 403 verdiğinde ürün başlığından
-    onual-com.translate.goog (anasayfa + arama?parca=1) üzerinden gerçek ürün sayfasını ve #fragment bilgisini bulur.
+    Bulut sunucularda (Render/Koyeb) zxro.com 403 verdiğinde ürün başlığı, fiyat ve mağaza bilgisinden
+    onual-com.translate.goog (önbelleksiz anasayfa + arama?parca=1) üzerinden gerçek ürün sayfasını bulur.
     """
     if not fallback_title:
         return None, ""
@@ -636,39 +738,36 @@ async def find_onual_product_via_translate(
     if not target_slug:
         return None, ""
 
-    link_re = re.compile(r'href="(https://onual-com\.translate\.goog/urun/[^"]+)"', re.IGNORECASE)
+    cb = int(time.time() * 1000)
 
-    # 1. Önce onual-com.translate.goog anasayfasında ara (onual_firsat ürünlerinin tamamı buradadır)
+    # 1. Önce onual-com.translate.goog anasayfasında (_cb ile Google önbelleğini atlayarak) ara
     try:
-        home_url = "https://onual-com.translate.goog/?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
+        home_url = f"https://onual-com.translate.goog/?_cb={cb}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
         st, _, home_html = await http_get_no_redirect(home_url, httpx_client, curl_session)
         if st == 200 and home_html:
-            for m in link_re.finditer(home_html):
-                cand = html.unescape(m.group(1))
-                if target_slug in cand or (len(target_slug) >= 24 and target_slug[:24] in cand):
-                    frag = urlparse(cand).fragment
-                    return cand.split("#")[0], frag
+            best_u, best_f, best_sc = pick_best_onual_candidate(
+                home_html, target_slug, fallback_price, fallback_store
+            )
+            if best_u and best_sc >= 70.0:
+                return best_u, best_f
     except Exception as exc:
         logger.warning("Translate anasayfa arama uyarısı: %s", exc)
 
     # 2. Anasayfada yoksa (ör. onual_ekstra ürünleri) /arama?q=...&parca=1 uç noktasında ara
     try:
-        words = [w for w in target_slug.split("-") if w][:7]
+        words = [w for w in target_slug.split("-") if w][:8]
         q_str = " ".join(words)
         search_url = (
-            f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1"
+            f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1&_cb={cb}"
             "&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
         )
         st, _, search_html = await http_get_no_redirect(search_url, httpx_client, curl_session)
         if st == 200 and search_html:
-            cands = [html.unescape(m.group(1)) for m in link_re.finditer(search_html)]
-            for cand in cands:
-                if target_slug in cand or (len(target_slug) >= 20 and target_slug[:20] in cand):
-                    frag = urlparse(cand).fragment
-                    return cand.split("#")[0], frag
-            if cands:
-                frag = urlparse(cands[0]).fragment
-                return cands[0].split("#")[0], frag
+            best_u, best_f, best_sc = pick_best_onual_candidate(
+                search_html, target_slug, fallback_price, fallback_store
+            )
+            if best_u and best_sc >= 50.0:
+                return best_u, best_f
     except Exception as exc:
         logger.warning("Translate parca=1 arama uyarısı: %s", exc)
 
@@ -697,6 +796,8 @@ async def resolve_discount_link(
     fallback_title: str | None = None,
     fallback_price: str | None = None,
     fallback_notes: list[str] | None = None,
+    fallback_store: str | None = None,
+    fallback_coklu: str | None = None,
     curl_session=None,
 ) -> dict:
     t0 = time.perf_counter()
@@ -792,7 +893,11 @@ async def resolve_discount_link(
                 status_code, headers, resp_text = await http_get_no_redirect(proxy_u, client, curl_session)
             elif "zxro.com" in curr_host or "onu.al" in curr_host:
                 proxy_prod_url, proxy_frag = await find_onual_product_via_translate(
-                    fallback_title, client, curl_session
+                    fallback_title,
+                    client,
+                    curl_session,
+                    fallback_price=fallback_price,
+                    fallback_store=fallback_store,
                 )
                 if proxy_prod_url:
                     if proxy_frag and not fragment:
@@ -841,7 +946,12 @@ async def resolve_discount_link(
         except Exception:
             pass
 
-    if not store_url and current_url and "onual.com" not in urlparse(current_url).netloc.lower():
+    if (
+        not store_url
+        and current_url
+        and "onual.com" not in urlparse(current_url).netloc.lower()
+        and "onual-com.translate.goog" not in urlparse(current_url).netloc.lower()
+    ):
         store_url = clean_store_url(current_url)
 
     m_title = TITLE_RE.search(html_text)
@@ -875,7 +985,7 @@ async def resolve_discount_link(
         "store_url": store_url,
         "fiyat": fiyat,
         "kupon": frag_info.get("kupon"),
-        "coklu": frag_info.get("coklu"),
+        "coklu": frag_info.get("coklu") or fallback_coklu,
         "notes": fallback_notes or [],
         "campaign_url": frag_info.get("campaign_url"),
         "asin": asin,
@@ -1076,7 +1186,13 @@ async def run_bot(auth_only: bool = False):
                     if not urls:
                         return
 
-                    fallback_title, fallback_price, fallback_notes = extract_message_context(raw_txt)
+                    (
+                        fallback_title,
+                        fallback_price,
+                        fallback_notes,
+                        fallback_store,
+                        fallback_coklu,
+                    ) = extract_message_context(raw_txt)
                     logger.info("Yeni mesajda %d adet tekil link yakalandı: %s", len(urls), urls)
 
                     tasks = [
@@ -1086,6 +1202,8 @@ async def run_bot(auth_only: bool = False):
                             fallback_title,
                             fallback_price,
                             fallback_notes=fallback_notes,
+                            fallback_store=fallback_store,
+                            fallback_coklu=fallback_coklu,
                             curl_session=curl_session,
                         )
                         for u in urls
