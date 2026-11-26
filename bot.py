@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import html
 import json
 import logging
@@ -33,6 +34,21 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("indirim_bot")
+
+RECENT_LOGS: deque[str] = deque(maxlen=50)
+
+
+class MemoryLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord):
+        try:
+            RECENT_LOGS.append(self.format(record))
+        except Exception:
+            pass
+
+
+_mem_handler = MemoryLogHandler()
+_mem_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))
+logger.addHandler(_mem_handler)
 
 load_dotenv()
 
@@ -77,8 +93,13 @@ async def start_health_server():
 
     async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
-            await asyncio.wait_for(reader.read(1024), timeout=2.0)
-            body = b"OK - Telegram Indirim Botu 7/24 Aktif\n"
+            req_bytes = await asyncio.wait_for(reader.read(1024), timeout=2.0)
+            req_line = req_bytes.decode("utf-8", errors="ignore").splitlines()[0] if req_bytes else ""
+            if "/logs" in req_line:
+                log_text = "\n".join(RECENT_LOGS) or "Henuz log yok."
+                body = f"OK - Telegram Indirim Botu 7/24 Aktif\n\n--- SON LOGLAR ---\n{log_text}\n".encode("utf-8")
+            else:
+                body = b"OK - Telegram Indirim Botu 7/24 Aktif\n"
             response = (
                 b"HTTP/1.1 200 OK\r\n"
                 b"Content-Type: text/plain; charset=utf-8\r\n"
@@ -716,12 +737,11 @@ def pick_best_onual_candidate(
         score = 0.0
         if cand_slug == target_slug or target_slug in cand_slug:
             score += 1000.0
-        elif overlap_ratio < 0.5:
-            # Kelimelerin yarısından azı uyuşuyorsa (ör. sadece marka adı aynıysa) kesinlikle atla
+        elif overlap_ratio < 0.35:
             continue
         score += overlap_ratio * 100.0
 
-        # Mağaza kontrolü (mesajda Hepsiburada yazarken Amazon ürününü seçmeyi engeller)
+        # Mağaza kontrolü (mesajda Hepsiburada yazarken Hepsiburada kartına yüksek puan ver, farklıysa puan kır)
         if fallback_store:
             m_st = CARD_STORE_RE.search(card_body)
             if m_st:
@@ -729,8 +749,7 @@ def pick_best_onual_candidate(
                 if card_store and (fallback_store in card_store or card_store in fallback_store):
                     score += 250.0
                 elif card_store:
-                    # Farklı mağaza ise bu adayı ele
-                    continue
+                    score -= 200.0
 
         # Fiyat kontrolü (#fiyat=305 ile mesajdaki 305 TL eşleşiyorsa büyük puan ver)
         frag_qs = parse_qs(frag)
@@ -757,8 +776,9 @@ async def find_onual_product_via_translate(
 ) -> tuple[str | None, str]:
     """
     Bulut sunucularda (Render/Koyeb) zxro.com 403 verdiğinde:
-    1) Önce anasayfayı (~200-400 ms) kontrol eder ve bulduğu an arama sorgusunu (~2.5 sn) beklemeden ANINDA döner!
-    2) Sadece anasayfada yoksa (onual_ekstra ürünleri) arka planda başlatılmış arama sonucunu kullanır.
+    1) Önce anasayfayı kontrol eder (Google Translate 429 limitine takılmamak için _cb olmadan,
+       ve gerekirse doğrudan onual.com Cloudflare Edge Cache üzerinden).
+    2) Sadece anasayfada yoksa (onual_ekstra ürünleri) /arama?q=...&parca=1 uç noktasında arar.
     """
     if not fallback_title:
         return None, ""
@@ -767,60 +787,40 @@ async def find_onual_product_via_translate(
     if not target_slug:
         return None, ""
 
-    words = [w for w in target_slug.split("-") if w][:6]
-    q_str = " ".join(words)
-
-    for attempt in range(2):
-        cb = int(time.time() * 1000) + attempt
-        home_url = f"https://onual-com.translate.goog/?_cb={cb}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
-        search_url = (
-            f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1&_cb={cb}"
-            "&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
-        )
-
-        # Arama sorgusunu arka planda başlat ama anasayfayı (~400ms) İLK olarak bekle;
-        # anasayfada bulunduğu anda 2.5 saniyelik arama sorgusunu iptal edip anında dön!
-        search_task = asyncio.create_task(http_get_no_redirect(search_url, httpx_client, curl_session))
-        home_html = ""
+    # 1. Önce doğrudan onual.com/ (Cloudflare Edge Cache - ~200ms ve 0 Translate kotası),
+    # 403 verirse veya bulunamazsa onual-com.translate.goog anasayfasında ara
+    for home_url in (
+        "https://onual.com/",
+        "https://onual-com.translate.goog/?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
+    ):
         try:
             st, _, home_html = await http_get_no_redirect(home_url, httpx_client, curl_session)
             if st == 200 and home_html:
                 home_u, home_f, home_sc = pick_best_onual_candidate(
                     home_html, target_slug, fallback_price, fallback_store
                 )
-                if home_u and home_sc >= 70.0:
-                    search_task.cancel()
+                if home_u and home_sc >= 50.0:
                     return home_u, home_f
         except Exception as exc:
-            logger.warning("Translate anasayfa arama uyarısı: %s", exc)
+            logger.warning("Anasayfa arama uyarısı (%s): %s", home_url, exc)
 
-        # Anasayfada bulunamadıysa (onual_ekstra ürünü), zaten arka planda çalışmakta olan arama sonucunu al
-        try:
-            st, _, search_html = await search_task
-            if st == 200 and search_html:
-                search_u, search_f, search_sc = pick_best_onual_candidate(
-                    search_html, target_slug, fallback_price, fallback_store
-                )
-                if search_u and search_sc >= 50.0:
-                    m_pid = re.search(r"(-p-\d+)", search_u)
-                    if m_pid and home_html:
-                        pid_str = m_pid.group(1)
-                        m_home_link = re.search(
-                            rf'href="([^"]*urun/[^"]*{re.escape(pid_str)}[^"]*)"',
-                            home_html,
-                        )
-                        if m_home_link:
-                            _, h_frag = normalize_onual_candidate_url(m_home_link.group(1))
-                            if h_frag:
-                                search_f = h_frag
-                    return search_u, search_f
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            logger.warning("Translate parca=1 arama uyarısı: %s", exc)
-
-        if attempt == 0:
-            await asyncio.sleep(0.5)
+    # 2. Anasayfada yoksa (ör. onual_ekstra ürünleri) /arama?q=...&parca=1 uç noktasında ara
+    try:
+        words = [w for w in target_slug.split("-") if w][:7]
+        q_str = " ".join(words)
+        search_url = (
+            f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1"
+            "&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
+        )
+        st, _, search_html = await http_get_no_redirect(search_url, httpx_client, curl_session)
+        if st == 200 and search_html:
+            search_u, search_f, search_sc = pick_best_onual_candidate(
+                search_html, target_slug, fallback_price, fallback_store
+            )
+            if search_u and search_sc >= 35.0:
+                return search_u, search_f
+    except Exception as exc:
+        logger.warning("Translate parca=1 arama uyarısı: %s", exc)
 
     return None, ""
 
@@ -980,7 +980,7 @@ async def resolve_discount_link(
 
         if status_code in (301, 302, 303, 307, 308):
             loc = headers.get("location") or headers.get("Location")
-            if not loc:
+            if not loc or "google.com/sorry" in loc:
                 break
             loc_parsed = urlparse(loc)
             if loc_parsed.fragment:

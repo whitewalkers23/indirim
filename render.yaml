@@ -2,7 +2,6 @@ services:
   - type: web
     name: telegram-indirim-bot
     runtime: docker
-    region: frankfurt
     plan: free
     healthCheckPath: /health
     envVars:
