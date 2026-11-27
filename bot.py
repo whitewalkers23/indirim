@@ -947,13 +947,15 @@ async def find_onual_product_via_translate(
             if home_u and home_sc >= 60.0:
                 return home_u, home_f
 
-        ts = int(time.time())
+        ts = int(time.time() * 1000)
+        # /index.php Cloudflare statik önbelleğini (cf-cache-status: HIT, 60sn gecikme) %100 bypass edip
+        # cf-cache-status: DYNAMIC olarak saniyesi saniyesine canlı anasayfayı (#kupon, #link_h, #coklu ile) döndürür!
         home_candidates = (
-            (f"https://onual-com.translate.goog/?live=1&t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",)
+            (f"https://onual-com.translate.goog/index.php?t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",)
             if ZXRO_CLOUDFLARE_BLOCKED
             else (
-                f"https://onual.com/?live=1&t={ts}",
-                f"https://onual-com.translate.goog/?live=1&t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
+                f"https://onual.com/index.php?t={ts}",
+                f"https://onual-com.translate.goog/index.php?t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
             )
         )
         for home_url in home_candidates:
