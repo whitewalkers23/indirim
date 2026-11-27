@@ -453,35 +453,36 @@ def format_notification_html(res: dict) -> str:
     title = html.escape(res.get("title") or "İndirim Fırsatı")
     lines.append(f"🔥 <b>{title}</b>")
 
+    if res.get("kupon"):
+        lines.append(f"🎟️ <b>Kupon:</b> <code>{html.escape(str(res['kupon']))}</code>")
+
+    for note in res.get("notes") or []:
+        escaped_note = html.escape(str(note))
+        escaped_note = COUPON_IN_NOTE_RE.sub(r"<code>\1</code>", escaped_note)
+        lines.append(escaped_note)
+
+    if res.get("coklu"):
+        parts = str(res["coklu"]).split("-")
+        if len(parts) == 2:
+            lines.append(f"📦 <b>Çoklu Alım: {html.escape(parts[0])} adetx{html.escape(parts[1])} TL</b>")
+
     if res.get("fiyat"):
         price_str = str(res["fiyat"]).strip()
         if not price_str.upper().endswith("TL"):
             price_str = f"{price_str} TL"
         disc_pct = compute_discount_pct(res)
         pct_badge = f" (%{disc_pct} İndirim)" if disc_pct else ""
-        lines.append(f"🟢 <b>Fiyat: {html.escape(price_str)}{pct_badge}</b>")
+        lines.append(f"💰 <b>Fiyat: {html.escape(price_str)}{pct_badge}</b>")
 
     ph = res.get("price_history") or {}
     if ph.get("avg"):
-        lines.append(f"🔴 <b>Ortalama: {html.escape(str(ph['avg']))}</b>")
+        lines.append(f"📊 <b>Ortalama: {html.escape(str(ph['avg']))}</b>")
     if ph.get("min"):
-        lines.append(f"🔵 <b>En Düşük: {html.escape(str(ph['min']))}</b>")
+        lines.append(f"⬇️ <b>En Düşük: {html.escape(str(ph['min']))}</b>")
 
     if ph.get("recent"):
         hist_str = " ← ".join(html.escape(str(x)) for x in ph["recent"]) + " TL"
         lines.append(f"📉 <b>Geçmiş:</b> {hist_str}")
-
-    if res.get("kupon"):
-        lines.append(f"🎟️ <b>Kupon:</b> <code>{html.escape(str(res['kupon']))}</code>")
-    if res.get("coklu"):
-        parts = str(res["coklu"]).split("-")
-        if len(parts) == 2:
-            lines.append(f"📦 <b>Çoklu Alım: {html.escape(parts[0])} adetx{html.escape(parts[1])} TL</b>")
-
-    for note in res.get("notes") or []:
-        escaped_note = html.escape(str(note))
-        escaped_note = COUPON_IN_NOTE_RE.sub(r"<code>\1</code>", escaped_note)
-        lines.append(escaped_note)
 
     if res.get("store_url"):
         lines.append(f"🛍️ {html.escape(res['store_url'])}")
@@ -1378,34 +1379,35 @@ def format_notification_message(res: dict) -> str:
     title = res.get("title") or "İndirim Fırsatı"
     lines.append(f"🔥 **{title}**")
 
+    if res.get("kupon"):
+        lines.append(f"🎟️ **Kupon:** `{res['kupon']}`")
+
+    for note in res.get("notes") or []:
+        md_note = COUPON_IN_NOTE_RE.sub(r"`\1`", str(note))
+        lines.append(md_note)
+
+    if res.get("coklu"):
+        parts = res["coklu"].split("-")
+        if len(parts) == 2:
+            lines.append(f"📦 **Çoklu Alım: {parts[0]} adetx{parts[1]} TL**")
+
     if res.get("fiyat"):
         price_str = str(res["fiyat"]).strip()
         if not price_str.upper().endswith("TL"):
             price_str = f"{price_str} TL"
         disc_pct = compute_discount_pct(res)
         pct_badge = f" (%{disc_pct} İndirim)" if disc_pct else ""
-        lines.append(f"🟢 **Fiyat: {price_str}{pct_badge}**")
+        lines.append(f"💰 **Fiyat: {price_str}{pct_badge}**")
 
     ph = res.get("price_history") or {}
     if ph.get("avg"):
-        lines.append(f"🔴 **Ortalama: {ph['avg']}**")
+        lines.append(f"📊 **Ortalama: {ph['avg']}**")
     if ph.get("min"):
-        lines.append(f"🔵 **En Düşük: {ph['min']}**")
+        lines.append(f"⬇️ **En Düşük: {ph['min']}**")
 
     if ph.get("recent"):
         hist_str = " ← ".join(ph["recent"]) + " TL"
         lines.append(f"📉 **Geçmiş:** {hist_str}")
-
-    if res.get("kupon"):
-        lines.append(f"🎟️ **Kupon:** `{res['kupon']}`")
-    if res.get("coklu"):
-        parts = res["coklu"].split("-")
-        if len(parts) == 2:
-            lines.append(f"📦 **Çoklu Alım: {parts[0]} adetx{parts[1]} TL**")
-
-    for note in res.get("notes") or []:
-        md_note = COUPON_IN_NOTE_RE.sub(r"`\1`", str(note))
-        lines.append(md_note)
 
     if res.get("store_url"):
         lines.append(f"🛍️ {res['store_url']}")
