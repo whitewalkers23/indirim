@@ -438,6 +438,7 @@ async def ensure_bot_is_channel_admin(client: TelegramClient, target_entity, htt
             post_messages=True,
             edit_messages=True,
             delete_messages=True,
+            pin_messages=True,
         )
         await client(EditAdminRequest(channel=target_entity, user_id=bot_entity, admin_rights=rights, rank="Haberci"))
         logger.info("@%s hedef kanala otomatik yönetici (Admin) olarak tanımlandı!", bot_username)
@@ -595,79 +596,156 @@ def format_notification_html(res: dict) -> str:
     return "\n".join(lines)
 
 
+def get_store_display_name(store_url: str | None) -> str:
+    """Mağaza URL'sinden buton üzerinde gösterilecek temiz mağaza adını döndürür."""
+    if not store_url:
+        return "Mağaza"
+    host = urlparse(store_url).netloc.lower()
+    store_map = (
+        ("amazon", "Amazon"),
+        ("hepsiburada", "Hepsiburada"),
+        ("hb.biz", "Hepsiburada"),
+        ("trendyol", "Trendyol"),
+        ("ty.gl", "Trendyol"),
+        ("n11", "n11"),
+        ("teknosa", "Teknosa"),
+        ("boyner", "Boyner"),
+        ("mediamarkt", "MediaMarkt"),
+        ("pazarama", "Pazarama"),
+        ("migros", "Migros"),
+        ("karaca", "Karaca"),
+    )
+    for key, label in store_map:
+        if key in host:
+            return label
+    return "Mağaza"
+
+
+def build_inline_reply_markup(res: dict) -> dict | None:
+    """Mesajın altında tek tıkla mağaza uygulamasını açan geniş Inline URL butonunu oluşturur."""
+    store_url = res.get("store_url")
+    if not store_url or not store_url.startswith("http"):
+        return None
+
+    store_name = get_store_display_name(store_url)
+    label_parts = [f"🛍️ {store_name}'da Aç"]
+
+    if res.get("fiyat"):
+        price_str = str(res["fiyat"]).strip()
+        if not price_str.upper().endswith("TL"):
+            price_str = f"{price_str} TL"
+        disc_pct = compute_discount_pct(res)
+        if disc_pct:
+            label_parts.append(f"{price_str} (%{disc_pct} İndirim)")
+        else:
+            label_parts.append(price_str)
+
+    btn_text = "  •  ".join(label_parts)
+    return {"inline_keyboard": [[{"text": btn_text, "url": store_url}]]}
+
+
 async def send_via_bot_api(
     http_client: httpx.AsyncClient,
     chat_id: str | int,
     res: dict,
     event_message=None,
     pre_downloaded_photo: bytes | None = None,
-) -> bool:
-    """Bildirim düşmesi için mesajı ve fotoğrafı @WhiteWaker_bot (BOT_TOKEN) üzerinden gönderir."""
+    pin_message: bool = False,
+) -> int | None:
+    """Bildirim düşmesi için mesajı, fotoğrafı ve mağaza butonunu @WhiteWaker_bot üzerinden gönderir; message_id döner."""
     if not BOT_TOKEN:
-        return False
+        return None
 
     caption_html = format_notification_html(res)
+    reply_markup = build_inline_reply_markup(res)
     base_api = f"https://api.telegram.org/bot{BOT_TOKEN}"
+    sent_msg_id: int | None = None
 
     # 1. Kaynak Telegram mesajından paralel indirilmiş fotoğraf bellekte hazırsa İLK olarak onu gönder!
-    # (Telegram sunucularının Hepsiburada/Trendyol/N11 Akamai CDN'inden görsel indirmeye çalışırken 1-3 sn takılmasını önler)
     if pre_downloaded_photo or (event_message and getattr(event_message, "photo", None)):
         try:
             photo_bytes = pre_downloaded_photo or await event_message.download_media(bytes)
             if photo_bytes:
+                form_data = {
+                    "chat_id": str(chat_id),
+                    "caption": caption_html,
+                    "parse_mode": "HTML",
+                }
+                if reply_markup:
+                    form_data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
                 r = await http_client.post(
                     f"{base_api}/sendPhoto",
-                    data={
-                        "chat_id": str(chat_id),
-                        "caption": caption_html,
-                        "parse_mode": "HTML",
-                    },
+                    data=form_data,
                     files={"photo": ("product.jpg", photo_bytes, "image/jpeg")},
                     timeout=8.0,
                 )
                 if r.status_code == 200 and r.json().get("ok"):
-                    return True
+                    sent_msg_id = r.json().get("result", {}).get("message_id")
         except Exception as exc:
             logger.warning("Bot API bytes sendPhoto uyarısı: %s", exc)
 
     # 2. Mesajda fotoğraf yoksa ürün sayfasından çekilen görsel URL'si ile sendPhoto çağır
-    image_url = res.get("image_url")
-    if image_url:
-        try:
-            r = await http_client.post(
-                f"{base_api}/sendPhoto",
-                json={
+    if sent_msg_id is None:
+        image_url = res.get("image_url")
+        if image_url:
+            try:
+                payload = {
                     "chat_id": chat_id,
                     "photo": image_url,
                     "caption": caption_html,
                     "parse_mode": "HTML",
-                },
-                timeout=6.0,
-            )
-            if r.status_code == 200 and r.json().get("ok"):
-                return True
-        except Exception as exc:
-            logger.warning("Bot API URL sendPhoto uyarısı: %s", exc)
+                }
+                if reply_markup:
+                    payload["reply_markup"] = reply_markup
+                r = await http_client.post(
+                    f"{base_api}/sendPhoto",
+                    json=payload,
+                    timeout=6.0,
+                )
+                if r.status_code == 200 and r.json().get("ok"):
+                    sent_msg_id = r.json().get("result", {}).get("message_id")
+            except Exception as exc:
+                logger.warning("Bot API URL sendPhoto uyarısı: %s", exc)
 
     # 3. Görsel yoksa veya yüklenemediyse metin mesajı olarak gönder (önizleme kapalı)
-    try:
-        r = await http_client.post(
-            f"{base_api}/sendMessage",
-            json={
+    if sent_msg_id is None:
+        try:
+            payload = {
                 "chat_id": chat_id,
                 "text": caption_html,
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
-            },
-            timeout=8.0,
-        )
-        if r.status_code == 200 and r.json().get("ok"):
-            return True
-        logger.warning("Bot API sendMessage yanıtı: %s", r.text)
-    except Exception as exc:
-        logger.warning("Bot API sendMessage hatası: %s", exc)
+            }
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
+            r = await http_client.post(
+                f"{base_api}/sendMessage",
+                json=payload,
+                timeout=8.0,
+            )
+            if r.status_code == 200 and r.json().get("ok"):
+                sent_msg_id = r.json().get("result", {}).get("message_id")
+            else:
+                logger.warning("Bot API sendMessage yanıtı: %s", r.text)
+        except Exception as exc:
+            logger.warning("Bot API sendMessage hatası: %s", exc)
 
-    return False
+    # Öncelikli takip ürünüyse kanalda otomatik sabitle (Pin)
+    if sent_msg_id and pin_message:
+        try:
+            await http_client.post(
+                f"{base_api}/pinChatMessage",
+                json={
+                    "chat_id": chat_id,
+                    "message_id": sent_msg_id,
+                    "disable_notification": False,
+                },
+                timeout=5.0,
+            )
+        except Exception as exc:
+            logger.warning("Bot API pinChatMessage uyarısı: %s", exc)
+
+    return sent_msg_id
 
 
 def clean_store_url(raw_url: str) -> str:
@@ -1902,33 +1980,67 @@ async def run_bot(auth_only: bool = False):
                             media_to_send = res["image_url"]
 
                         async def dispatch_notification():
+                            is_priority = bool(res.get("matched_watchlist"))
                             # Önce @WhiteWaker_bot (Bot API) üzerinden gönder ki kullanıcıya bildirim düşsün!
-                            sent_by_bot = await send_via_bot_api(
+                            sent_msg_id = await send_via_bot_api(
                                 http_client,
                                 bot_api_chat_id,
                                 res,
                                 event_message=event.message,
                                 pre_downloaded_photo=pre_downloaded_photo,
+                                pin_message=is_priority,
                             )
-                            if sent_by_bot:
+
+                            # Öncelikli takip ürünüyse:
+                            # 1) Kanalda sabitlendiğinden emin ol (yedek olarak kullanıcı hesabıyla da sabitle)
+                            # 2) Aynı anda kullanıcının @WhiteWaker_bot özel sohbetine (DM) de alarm olarak gönder!
+                            if is_priority:
+                                if sent_msg_id:
+                                    try:
+                                        await client.pin_message(target_entity, sent_msg_id, notify=True)
+                                    except Exception:
+                                        pass
+                                if str(me.id) != str(bot_api_chat_id):
+                                    asyncio.create_task(
+                                        send_via_bot_api(
+                                            http_client,
+                                            me.id,
+                                            res,
+                                            event_message=event.message,
+                                            pre_downloaded_photo=pre_downloaded_photo,
+                                            pin_message=False,
+                                        )
+                                    )
+
+                            if sent_msg_id is not None:
                                 return
 
                             # Yedek: Bot kanala henüz eklenmemişse kullanıcı hesabıyla gönder
                             if media_to_send is not None:
                                 try:
-                                    await client.send_file(
+                                    sent_m = await client.send_file(
                                         target_entity,
                                         file=media_to_send,
                                         caption=msg_text,
                                     )
+                                    if is_priority and sent_m:
+                                        try:
+                                            await client.pin_message(target_entity, sent_m.id, notify=True)
+                                        except Exception:
+                                            pass
                                     return
                                 except Exception as img_exc:
                                     logger.warning("Görsel gönderilemedi (%s), metin olarak gönderiliyor...", img_exc)
-                            await client.send_message(
+                            sent_m = await client.send_message(
                                 target_entity,
                                 msg_text,
                                 link_preview=False,
                             )
+                            if is_priority and sent_m:
+                                try:
+                                    await client.pin_message(target_entity, sent_m.id, notify=True)
+                                except Exception:
+                                    pass
 
                         try:
                             await dispatch_notification()
