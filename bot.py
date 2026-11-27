@@ -245,6 +245,10 @@ RECENT_SENT_URLS: dict[str, float] = {}
 # sonraki mesajlarda boşa 403 beklemeyip 0 ms ile doğrudan Translate proxy'ye geçer.
 ZXRO_CLOUDFLARE_BLOCKED: bool = False
 
+# Anasayfa HTML kısa süreli (3 sn) RAM önbelleği (peş peşe gelen mesajlarda 0 ms anasayfa taraması sağlar)
+CACHED_HOME_HTML: str = ""
+CACHED_HOME_TS: float = 0.0
+
 # Asla nihai mağaza linki (store_url) olarak kabul edilmeyecek aracı/kısaltma domainleri
 INTERMEDIATE_DOMAINS = (
     "onual.com",
@@ -368,15 +372,8 @@ def parse_price_value(val: str | int | float | None) -> float | None:
         return None
 
 
-def is_at_or_below_min_price(res: dict) -> bool:
-    """
-    Ürünün güncel fiyatı (veya çoklu alım birim fiyatı):
-    1) Geçmiş en düşük fiyata eşit veya altındaysa (Fiyat <= En Düşük), VEYA
-    2) Mesajda '(Son 6 Ayın En Düşük Fiyatı)' etiketi varsa, VEYA
-    3) Mesajda 'Ortalama fiyatın %40+ altında' açıklaması varsa ya da Ortalama fiyatın >= %40 altındaysa, VEYA
-    4) Fiyat geçmişi bulunamayan ürünlerde (ör. TAZEFIRSAT) kupon kodu veya sepet kampanyası açıklaması (notes) varsa
-    True döner.
-    """
+def compute_discount_pct(res: dict) -> int | None:
+    """Ürünün ortalama fiyata göre indirim yüzdesini hesaplar veya mesajdaki yüzdeyi döndürür."""
     ph = res.get("price_history") or {}
     cur_val = parse_price_value(res.get("fiyat"))
     if res.get("coklu"):
@@ -386,17 +383,61 @@ def is_at_or_below_min_price(res: dict) -> bool:
             if coklu_val is not None and (cur_val is None or coklu_val < cur_val):
                 cur_val = coklu_val
 
-    min_val = parse_price_value(ph.get("min"))
-    if cur_val is not None and min_val is not None and cur_val <= min_val:
+    avg_val = parse_price_value(ph.get("avg"))
+    if cur_val is not None and avg_val is not None and avg_val > cur_val and avg_val > 0:
+        pct = round(((avg_val - cur_val) / avg_val) * 100)
+        if pct >= 15:
+            return pct
+
+    msg_pct = res.get("avg_discount_pct")
+    if isinstance(msg_pct, int) and msg_pct >= 15:
+        return msg_pct
+    return None
+
+
+def is_at_or_below_min_price(res: dict) -> bool:
+    """
+    Ürünün güncel fiyatı (veya çoklu alım birim fiyatı):
+    1) Genel kupon kodu duyurusuysa (SEPET1000, FIRSAT150 vb.), VEYA
+    2) Mesajda '(Son 6 Ayın En Düşük Fiyatı)' veya 'Ortalama fiyatın %40+ altında' etiketi varsa, VEYA
+    3) Geçmiş en düşük fiyata eşit/altındaysa (ancak mesajda açıkça '%35 altında' gibi <%40 yazıyorsa ve
+       'Son 6 Ayın En Düşük Fiyatı' etiketi yoksa, yeni eklenen ürünün bugünkü fiyatının statMin sayılmasını engeller), VEYA
+    4) Ortalama fiyatın >= %40 altındaysa, VEYA
+    5) Fiyat geçmişi bulunamayan ürünlerde (ör. TAZEFIRSAT) kupon kodu veya sepet kampanyası açıklaması (notes) varsa
+    True döner.
+    """
+    if res.get("is_coupon_announcement"):
         return True
 
+    if res.get("is_tagged_lowest") or res.get("is_40pct_below_avg"):
+        return True
+
+    ph = res.get("price_history") or {}
+    cur_val = parse_price_value(res.get("fiyat"))
+    if res.get("coklu"):
+        parts = str(res["coklu"]).split("-")
+        if len(parts) == 2:
+            coklu_val = parse_price_value(parts[1])
+            if coklu_val is not None and (cur_val is None or coklu_val < cur_val):
+                cur_val = coklu_val
+
+    msg_avg_pct = res.get("avg_discount_pct")
     avg_val = parse_price_value(ph.get("avg"))
     if cur_val is not None and avg_val is not None and avg_val > 0:
         if ((avg_val - cur_val) / avg_val) >= 0.395:
             return True
 
-    if res.get("is_tagged_lowest") or res.get("is_40pct_below_avg"):
-        return True
+    min_val = parse_price_value(ph.get("min"))
+    if cur_val is not None and min_val is not None:
+        # Eğer mesajda açıkça "Ortalama fiyatın %35 altında" gibi <%40 bir oran belirtilmişse ve
+        # "Son 6 Ayın En Düşük Fiyatı" etiketi yoksa, onual.com bugünkü fiyatı tabloya yeni eklediği için
+        # statMin == cur_val çıkmıştır; sadece geçmiş en düşük fiyatın kesin altındaysa (<) veya yeterli geçmiş varsa kabul et
+        if isinstance(msg_avg_pct, int) and 0 < msg_avg_pct < 40:
+            return cur_val < min_val
+        if ph.get("count", 0) <= 2 and cur_val == min_val and avg_val is not None and cur_val > avg_val * 0.65:
+            return False
+        if cur_val <= min_val:
+            return True
 
     # Yöntem 2: Fiyat geçmişi bulunamayan ürünlerde (ör. TAZEFIRSAT) altında kupon/sepet açıklaması varsa kabul et
     if min_val is None and avg_val is None:
@@ -416,7 +457,9 @@ def format_notification_html(res: dict) -> str:
         price_str = str(res["fiyat"]).strip()
         if not price_str.upper().endswith("TL"):
             price_str = f"{price_str} TL"
-        lines.append(f"🟢 <b>Fiyat: {html.escape(price_str)}</b>")
+        disc_pct = compute_discount_pct(res)
+        pct_badge = f" (%{disc_pct} İndirim)" if disc_pct else ""
+        lines.append(f"🟢 <b>Fiyat: {html.escape(price_str)}{pct_badge}</b>")
 
     ph = res.get("price_history") or {}
     if ph.get("avg"):
@@ -542,10 +585,13 @@ def clean_store_url(raw_url: str) -> str:
             asin = m.group(1).upper()
             return f"https://www.amazon.com.tr/dp/{asin}"
 
-    # 3. Hepsiburada veya N11 arama sayfasıysa (?q=... kalsın), ürün sayfasıysa takip parametrelerini temizle
+    # 3. Hepsiburada veya N11 arama sayfasıysa: HBCV/HBV ürün koduysa doğrudan ürün sayfasına çevir, değilse ?q=... koru
     if "hepsiburada.com" in host:
-        if parsed.path.startswith("/ara") and "q" in qs:
-            return f"https://www.hepsiburada.com/ara?q={quote(qs['q'][0])}"
+        if parsed.path.startswith("/ara") and "q" in qs and qs["q"]:
+            q_val = qs["q"][0].strip()
+            if re.match(r"^HB(?:CV|V)[0-9A-Z]{8,14}$", q_val, re.IGNORECASE):
+                return f"https://www.hepsiburada.com/urun-p-{q_val.upper()}"
+            return f"https://www.hepsiburada.com/ara?q={quote(q_val)}"
         return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
 
     if "n11.com" in host:
@@ -631,16 +677,30 @@ def extract_price_history(html_text: str) -> dict | None:
         "avg": stat_avg,
         "max": stat_max,
         "recent": recent_prices,
+        "count": len(history_items),
     }
 
 
+IGNORED_PAREN_NOTES = (
+    "en düşük fiyat",
+    "kargo bedava",
+    "ücretsiz kargo",
+    "doğrulanmış satıcı",
+    "adet alımda",
+)
+
+
 def extract_message_notes(msg_text: str) -> list[str]:
-    """Telegram mesajında fiyatın altında yer alan kupon, sepete adet ekleme vb. açıklama satırlarını ayıklar."""
+    """Telegram mesajında fiyatın yanında veya altında yer alan kupon, sepete adet ekleme vb. açıklama satırlarını ayıklar."""
     if not msg_text:
         return []
     lines = [re.sub(r"\s+", " ", line).strip() for line in msg_text.splitlines() if line.strip()]
     notes: list[str] = []
     after_price = False
+    is_general_coupon_msg = not MSG_PRICE_RE.search(msg_text) and any(
+        k in msg_text.lower() for k in ("indirim kodu", "kupon", "promosyon kodu")
+    )
+
     for line in lines[1:]:
         if any(line.startswith(p) for p in ("🛍", "👉", "📣", "📂", "🔗", "💬", "📌")):
             if after_price:
@@ -649,27 +709,43 @@ def extract_message_notes(msg_text: str) -> list[str]:
         lower_line = line.lower()
         if any(
             k in lower_line
-            for k in ("firsata git", "fırsata git", "tazefirsat.com", "http://", "https://", "tanıtım")
+            for k in (
+                "firsata git",
+                "fırsata git",
+                "tazefirsat.com",
+                "http://",
+                "https://",
+                "tanıtım",
+                "tıklayın",
+                "aşağıdaki bağlantı",
+                "tarafından sağlandı",
+            )
         ):
             continue
         if re.match(r"^(?:🏷️|💳|💰|Fiyat[:\s]*)\s*[0-9]", line, re.IGNORECASE):
             after_price = True
+            # Fiyat satırının yanındaki parantez içi önemli uyarıyı yakala: ör. "💳 3.099 TL (İndirim son sayfada uygulanır)"
+            for m_p in re.finditer(r"\(([^)]+)\)", line):
+                p_txt = m_p.group(1).strip()
+                if p_txt and not any(ign in p_txt.lower() for ign in IGNORED_PAREN_NOTES):
+                    notes.append(f"⚠️ {p_txt}")
             continue
-        if line.startswith(("⚡", "⚠", "🎟", "ℹ️", "💡")) or after_price:
-            notes.append(line)
+        if line.startswith(("⚡", "⚠", "🎟", "ℹ️", "💡", "‼️", "❗")) or after_price or is_general_coupon_msg:
+            if not re.match(r"^[A-Z0-9]{4,20}$", line):
+                notes.append(line)
     return notes
 
 
 def extract_message_context(
     msg_text: str,
-) -> tuple[str | None, str | None, list[str], str | None, str | None]:
-    """Telegram mesaj metninden ürün başlığını, fiyatı, ek açıklamaları, mağaza adını ve çoklu alım bilgisini ayıklar."""
+) -> tuple[str | None, str | None, list[str], str | None, str | None, str | None, bool]:
+    """Telegram mesaj metninden ürün başlığını, fiyatı, ek açıklamaları, mağaza adını, çoklu alım ve kupon duyurusunu ayıklar."""
     if not msg_text:
-        return None, None, [], None, None
+        return None, None, [], None, None, None, False
     lines = [line.strip() for line in msg_text.splitlines() if line.strip()]
     fallback_title = None
     if lines:
-        first = re.sub(r"https?://\S+", "", lines[0]).strip("🔎👉👈* _")
+        first = re.sub(r"https?://\S+", "", lines[0]).strip("🔎👉👈📣🛍️* _")
         if len(first) > 3:
             fallback_title = first
 
@@ -688,8 +764,31 @@ def extract_message_context(
     if m_coklu:
         fallback_coklu = f"{m_coklu.group(1)}-{m_coklu.group(2).replace('.', '')}"
 
+    fallback_kupon = None
+    m_kup = re.search(r"(?:indirim\s+kodu|kupon\s+kodu)[:\s]+([A-Z0-9]{4,20})\b", msg_text, re.IGNORECASE)
+    if m_kup:
+        fallback_kupon = m_kup.group(1).upper()
+    elif not fallback_price:
+        for l in lines[1:]:
+            if re.match(r"^[A-Z0-9]{5,20}$", l) and any(c.isdigit() for c in l):
+                fallback_kupon = l
+                break
+
+    is_coupon_announcement = bool(
+        not fallback_price
+        and (fallback_kupon or any(k in msg_text.lower() for k in ("indirim kodu", "kupon yağmuru", "promosyon kodu")))
+    )
+
     fallback_notes = extract_message_notes(msg_text)
-    return fallback_title, fallback_price, fallback_notes, fallback_store, fallback_coklu
+    return (
+        fallback_title,
+        fallback_price,
+        fallback_notes,
+        fallback_store,
+        fallback_coklu,
+        fallback_kupon,
+        is_coupon_announcement,
+    )
 
 
 def slugify_tr(text: str) -> str:
@@ -823,12 +922,14 @@ async def find_onual_product_via_translate(
     curl_session=None,
     fallback_price: str | None = None,
     fallback_store: str | None = None,
+    skip_homepage: bool = False,
 ) -> tuple[str | None, str]:
     """
     Bulut sunucularda (Render/Koyeb) zxro.com 403 verdiğinde:
-    1) Önce anasayfayı (live=1&t=ts ile taze olarak) kontrol eder.
-    2) Sadece anasayfada yoksa (onual_ekstra ürünleri) /arama?q=...&parca=1 uç noktasında arar.
+    - onual_ekstra mesajlarında (skip_homepage=True) anasayfayı hiç sorgulamadan doğrudan /arama?parca=1&s=1 çalıştırır (~500 ms kazanç).
+    - onual_firsat mesajlarında önce 3 saniyelik RAM önbellekli anasayfayı kontrol eder, yoksa /arama'ya geçer.
     """
+    global CACHED_HOME_HTML, CACHED_HOME_TS
     if not fallback_title:
         return None, ""
 
@@ -836,47 +937,69 @@ async def find_onual_product_via_translate(
     if not target_slug:
         return None, ""
 
-    ts = int(time.time())
-    # 1. Önce onual-com.translate.goog anasayfasında (onual.com'un kendi live=1&t=... parametresiyle taze) ara
-    home_candidates = (
-        (f"https://onual-com.translate.goog/?live=1&t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",)
-        if ZXRO_CLOUDFLARE_BLOCKED
-        else (
-            f"https://onual.com/?live=1&t={ts}",
-            f"https://onual-com.translate.goog/?live=1&t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
-        )
-    )
-    for home_url in home_candidates:
-        try:
-            st, _, home_html = await http_get_no_redirect(home_url, httpx_client, curl_session)
-            if st == 200 and home_html:
-                home_u, home_f, home_sc = pick_best_onual_candidate(
-                    home_html, target_slug, fallback_price, fallback_store
-                )
-                if home_u and home_sc >= 60.0:
-                    return home_u, home_f
-        except Exception as exc:
-            logger.warning("Anasayfa arama uyarısı (%s): %s", home_url, exc)
-
-    # 2. Anasayfada yoksa (ör. onual_ekstra ürünleri) Türkçe karakterli orijinal kelimelerle ve s=1 (tam eşleşme sıralaması) ile ara
-    try:
-        tr_words = re.findall(r"[A-Za-z0-9çğıöşüÇĞİÖŞÜ]+", fallback_title)[:10]
-        q_str = " ".join(tr_words) if tr_words else " ".join(target_slug.split("-")[:10])
-        search_url = (
-            f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1&s=1"
-            "&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
-        )
-        st, _, search_html = await http_get_no_redirect(search_url, httpx_client, curl_session)
-        if st == 200 and search_html:
-            search_u, search_f, search_sc = pick_best_onual_candidate(
-                search_html, target_slug, fallback_price, fallback_store
+    async def check_homepage() -> tuple[str | None, str]:
+        global CACHED_HOME_HTML, CACHED_HOME_TS
+        now_m = time.monotonic()
+        if CACHED_HOME_HTML and (now_m - CACHED_HOME_TS) <= 2.5:
+            home_u, home_f, home_sc = pick_best_onual_candidate(
+                CACHED_HOME_HTML, target_slug, fallback_price, fallback_store
             )
-            if search_u and search_sc >= 60.0:
-                return search_u, search_f
-    except Exception as exc:
-        logger.warning("Translate parca=1&s=1 arama uyarısı: %s", exc)
+            if home_u and home_sc >= 60.0:
+                return home_u, home_f
 
-    return None, ""
+        ts = int(time.time())
+        home_candidates = (
+            (f"https://onual-com.translate.goog/?live=1&t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",)
+            if ZXRO_CLOUDFLARE_BLOCKED
+            else (
+                f"https://onual.com/?live=1&t={ts}",
+                f"https://onual-com.translate.goog/?live=1&t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
+            )
+        )
+        for home_url in home_candidates:
+            try:
+                st, _, home_html = await http_get_no_redirect(home_url, httpx_client, curl_session)
+                if st == 200 and home_html:
+                    CACHED_HOME_HTML = home_html
+                    CACHED_HOME_TS = time.monotonic()
+                    home_u, home_f, home_sc = pick_best_onual_candidate(
+                        home_html, target_slug, fallback_price, fallback_store
+                    )
+                    if home_u and home_sc >= 60.0:
+                        return home_u, home_f
+            except Exception as exc:
+                logger.warning("Anasayfa arama uyarısı (%s): %s", home_url, exc)
+        return None, ""
+
+    async def check_search() -> tuple[str | None, str]:
+        try:
+            tr_words = re.findall(r"[A-Za-z0-9çğıöşüÇĞİÖŞÜ]+", fallback_title)[:10]
+            q_str = " ".join(tr_words) if tr_words else " ".join(target_slug.split("-")[:10])
+            search_url = (
+                f"https://onual-com.translate.goog/arama?q={quote(q_str)}&parca=1&s=1"
+                "&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr"
+            )
+            st, _, search_html = await http_get_no_redirect(search_url, httpx_client, curl_session)
+            if st == 200 and search_html:
+                search_u, search_f, search_sc = pick_best_onual_candidate(
+                    search_html, target_slug, fallback_price, fallback_store
+                )
+                if search_u and search_sc >= 60.0:
+                    return search_u, search_f
+        except Exception as exc:
+            logger.warning("Translate parca=1&s=1 arama uyarısı: %s", exc)
+        return None, ""
+
+    if skip_homepage:
+        u, f = await check_search()
+        if u:
+            return u, f
+        return await check_homepage()
+
+    u, f = await check_homepage()
+    if u:
+        return u, f
+    return await check_search()
 
 
 async def http_get_no_redirect(url: str, httpx_client: httpx.AsyncClient, curl_session=None):
@@ -940,6 +1063,8 @@ async def resolve_discount_link(
     fallback_notes: list[str] | None = None,
     fallback_store: str | None = None,
     fallback_coklu: str | None = None,
+    fallback_kupon: str | None = None,
+    skip_homepage: bool = False,
     curl_session=None,
 ) -> dict:
     t0 = time.perf_counter()
@@ -981,8 +1106,8 @@ async def resolve_discount_link(
             "title": fallback_title,
             "store_url": cleaned,
             "fiyat": fallback_price,
-            "kupon": None,
-            "coklu": None,
+            "kupon": fallback_kupon,
+            "coklu": fallback_coklu,
             "notes": fallback_notes or [],
             "campaign_url": None,
             "asin": asin,
@@ -1011,7 +1136,7 @@ async def resolve_discount_link(
                 "title": fallback_title,
                 "store_url": cleaned_candidate,
                 "fiyat": frag_info.get("fiyat") or fallback_price,
-                "kupon": frag_info.get("kupon"),
+                "kupon": frag_info.get("kupon") or fallback_kupon,
                 "coklu": frag_info.get("coklu") or fallback_coklu,
                 "notes": fallback_notes or [],
                 "campaign_url": frag_info.get("campaign_url"),
@@ -1042,7 +1167,7 @@ async def resolve_discount_link(
                 "title": fallback_title,
                 "store_url": cleaned_final,
                 "fiyat": frag_info.get("fiyat") or fallback_price,
-                "kupon": frag_info.get("kupon"),
+                "kupon": frag_info.get("kupon") or fallback_kupon,
                 "coklu": frag_info.get("coklu") or fallback_coklu,
                 "notes": fallback_notes or [],
                 "campaign_url": frag_info.get("campaign_url"),
@@ -1070,6 +1195,7 @@ async def resolve_discount_link(
                     curl_session,
                     fallback_price=fallback_price,
                     fallback_store=fallback_store,
+                    skip_homepage=skip_homepage,
                 )
                 if proxy_prod_url:
                     if proxy_frag and not fragment:
@@ -1183,7 +1309,7 @@ async def resolve_discount_link(
         "image_url": image_url,
         "store_url": store_url,
         "fiyat": fiyat,
-        "kupon": frag_info.get("kupon"),
+        "kupon": frag_info.get("kupon") or fallback_kupon,
         "coklu": frag_info.get("coklu") or fallback_coklu,
         "notes": fallback_notes or [],
         "campaign_url": frag_info.get("campaign_url"),
@@ -1254,7 +1380,9 @@ def format_notification_message(res: dict) -> str:
         price_str = str(res["fiyat"]).strip()
         if not price_str.upper().endswith("TL"):
             price_str = f"{price_str} TL"
-        lines.append(f"🟢 **Fiyat: {price_str}**")
+        disc_pct = compute_discount_pct(res)
+        pct_badge = f" (%{disc_pct} İndirim)" if disc_pct else ""
+        lines.append(f"🟢 **Fiyat: {price_str}{pct_badge}**")
 
     ph = res.get("price_history") or {}
     if ph.get("avg"):
@@ -1381,7 +1509,11 @@ async def run_bot(auth_only: bool = False):
                         fallback_notes,
                         fallback_store,
                         fallback_coklu,
+                        fallback_kupon,
+                        is_coupon_announcement,
                     ) = extract_message_context(raw_txt)
+                    chat_username = (getattr(event.chat, "username", None) or "").lower()
+                    is_ekstra_source = "onual_ekstra" in chat_username or "🤖" in raw_txt
                     logger.info("Yeni mesajda %d adet tekil link yakalandı: %s", len(urls), urls)
 
                     # Mesajda fotoğraf varsa (ör. TAZEFIRSAT) link çözümüyle aynı anda paralel olarak RAM'e indirmeye başla
@@ -1398,6 +1530,8 @@ async def run_bot(auth_only: bool = False):
                             fallback_notes=fallback_notes,
                             fallback_store=fallback_store,
                             fallback_coklu=fallback_coklu,
+                            fallback_kupon=fallback_kupon,
+                            skip_homepage=is_ekstra_source,
                             curl_session=curl_session,
                         )
                         for u in urls
@@ -1413,7 +1547,8 @@ async def run_bot(auth_only: bool = False):
 
                     is_tagged_lowest = "en düşük fiyat" in raw_txt.lower()
                     m_avg_pct = AVG_DISCOUNT_PCT_RE.search(raw_txt)
-                    is_40pct_below_avg = bool(m_avg_pct and int(m_avg_pct.group(1)) >= 40)
+                    avg_discount_pct = int(m_avg_pct.group(1)) if m_avg_pct else None
+                    is_40pct_below_avg = bool(avg_discount_pct is not None and avg_discount_pct >= 40)
 
                     for u, res in zip(urls, results):
                         if isinstance(res, Exception):
@@ -1426,6 +1561,8 @@ async def run_bot(auth_only: bool = False):
 
                         res["is_tagged_lowest"] = is_tagged_lowest
                         res["is_40pct_below_avg"] = is_40pct_below_avg
+                        res["avg_discount_pct"] = avg_discount_pct
+                        res["is_coupon_announcement"] = is_coupon_announcement
 
                         # Sadece En Düşük fiyata eşit veya altındaki fırsatları kanala gönder
                         if not is_at_or_below_min_price(res):
