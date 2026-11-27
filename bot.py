@@ -65,6 +65,102 @@ SESSION_NAME = os.getenv("SESSION_NAME", "indirim_bot").strip()
 # Aynı ürün/linkin tekrar gönderilmesini engelleyen süre (saniye) - 10 dakika
 DEDUP_TTL_SECONDS = int(os.getenv("DEDUP_TTL_SECONDS", "600"))
 SESSION_B64 = os.getenv("SESSION_B64", "").strip()
+WATCHLIST_FILE = "watchlist.json"
+WATCHLIST_KEYWORDS: list[str] = []
+WATCHLIST_MSG_ID: int | None = None
+BOT_START_TIME = time.time()
+TOTAL_SENT_COUNT = 0
+
+
+def normalize_tr_text(text: str) -> str:
+    """Türkçe karakter duyarsız arama için metni küçük harfe ve ASCII benzerine çevirir."""
+    tr_map = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+    s = (text or "").translate(tr_map).lower()
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def load_local_watchlist():
+    global WATCHLIST_KEYWORDS
+    if os.path.exists(WATCHLIST_FILE):
+        try:
+            with open(WATCHLIST_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    WATCHLIST_KEYWORDS = [str(x).strip().lower() for x in data if str(x).strip()]
+        except Exception:
+            pass
+
+
+def save_local_watchlist():
+    try:
+        with open(WATCHLIST_FILE, "w", encoding="utf-8") as f:
+            json.dump(WATCHLIST_KEYWORDS, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+async def sync_watchlist_from_telegram(client: TelegramClient):
+    """Render/Koyeb yeniden başladığında Kayıtlı Mesajlar ('me') içindeki #WATCHLIST_CONFIG: yedeğinden kelimeleri geri yükler."""
+    global WATCHLIST_KEYWORDS, WATCHLIST_MSG_ID
+    load_local_watchlist()
+    try:
+        msgs = await client.get_messages("me", limit=30)
+        for m in msgs:
+            txt = (m.raw_text or "").strip()
+            if txt.startswith("#WATCHLIST_CONFIG:"):
+                WATCHLIST_MSG_ID = m.id
+                raw_json = txt.split("#WATCHLIST_CONFIG:", 1)[1].strip()
+                loaded = json.loads(raw_json)
+                if isinstance(loaded, list):
+                    WATCHLIST_KEYWORDS = [str(x).strip().lower() for x in loaded if str(x).strip()]
+                    save_local_watchlist()
+                    logger.info("Takip listesi Telegram bulut yedeğinden yüklendi: %s", WATCHLIST_KEYWORDS)
+                break
+    except Exception as exc:
+        logger.warning("Takip listesi Telegram'dan okunurken uyarı: %s", exc)
+
+
+async def persist_watchlist_to_telegram(client: TelegramClient):
+    """Takip listesini Kayıtlı Mesajlar'da tek bir mesaj üzerinde günceller (Render restartlarında kaybolmaması için)."""
+    global WATCHLIST_MSG_ID
+    save_local_watchlist()
+    payload = f"#WATCHLIST_CONFIG:{json.dumps(WATCHLIST_KEYWORDS, ensure_ascii=False)}"
+    try:
+        if WATCHLIST_MSG_ID:
+            try:
+                await client.edit_message("me", WATCHLIST_MSG_ID, payload)
+                return
+            except Exception:
+                WATCHLIST_MSG_ID = None
+        sent = await client.send_message("me", payload)
+        WATCHLIST_MSG_ID = sent.id
+    except Exception as exc:
+        logger.warning("Takip listesi Telegram'a yedeklenirken uyarı: %s", exc)
+
+
+def match_watchlist_keyword(title: str | None, raw_text: str | None = None) -> str | None:
+    """Ürün başlığında öncelikli takip listesinden bir kelime geçiyorsa eşleşen kelimeyi döner."""
+    if not WATCHLIST_KEYWORDS:
+        return None
+    norm_title = normalize_tr_text(title or "")
+    norm_raw = normalize_tr_text((raw_text or "").splitlines()[0] if raw_text else "")
+    combined = f"{norm_title} {norm_raw}".strip()
+    if not combined:
+        return None
+
+    for kw in WATCHLIST_KEYWORDS:
+        norm_kw = normalize_tr_text(kw)
+        if not norm_kw:
+            continue
+        # Çok kelimeli takip ise (ör. "kahve makinesi") tüm kelimeler başlıkta geçmeli veya tam ifade geçmeli
+        kw_tokens = [t for t in norm_kw.split() if t]
+        if len(kw_tokens) == 1:
+            if norm_kw in combined:
+                return kw
+        else:
+            if all(t in combined for t in kw_tokens):
+                return kw
+    return None
 
 
 def restore_session_from_env():
@@ -409,6 +505,10 @@ def is_at_or_below_min_price(res: dict) -> bool:
     if res.get("is_coupon_announcement"):
         return True
 
+    # Öncelikli takip listesindeki (watchlist) bir ürünse fiyat filtresine takılmadan her zaman gönder!
+    if res.get("matched_watchlist"):
+        return True
+
     if res.get("is_tagged_lowest") or res.get("is_40pct_below_avg"):
         return True
 
@@ -450,6 +550,11 @@ def is_at_or_below_min_price(res: dict) -> bool:
 def format_notification_html(res: dict) -> str:
     """Telegram Bot API (HTML modu) için kompakt mesaj formatı."""
     lines: list[str] = []
+    matched_kw = res.get("matched_watchlist")
+    if matched_kw:
+        lines.append("🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥")
+        lines.append(f"🚨 <b>ÖNCELİKLİ TAKİP (#{html.escape(str(matched_kw).upper())})</b> 🚨")
+
     title = html.escape(res.get("title") or "İndirim Fırsatı")
     lines.append(f"🔥 <b>{title}</b>")
 
@@ -1376,6 +1481,11 @@ def extract_candidate_urls(event) -> list[str]:
 
 def format_notification_message(res: dict) -> str:
     lines: list[str] = []
+    matched_kw = res.get("matched_watchlist")
+    if matched_kw:
+        lines.append("🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥")
+        lines.append(f"🚨 **ÖNCELİKLİ TAKİP (#{str(matched_kw).upper()})** 🚨")
+
     title = res.get("title") or "İndirim Fırsatı"
     lines.append(f"🔥 **{title}**")
 
@@ -1413,6 +1523,203 @@ def format_notification_message(res: dict) -> str:
         lines.append(f"🛍️ {res['store_url']}")
 
     return "\n".join(lines)
+
+
+async def register_bot_commands_menu(http_client: httpx.AsyncClient):
+    """@WhiteWaker_bot sohbetinde sol alt Menu (/) butonuna tıklandığında çıkacak hazır komut menüsünü tanımlar."""
+    if not BOT_TOKEN:
+        return
+    commands = [
+        {"command": "ekle", "description": "Öncelikli takip kelimesi ekle (ör: /ekle dyson, airfryer)"},
+        {"command": "sil", "description": "Takip listesinden kelime çıkar (ör: /sil dyson)"},
+        {"command": "liste", "description": "Öncelikli takip edilen kelimeleri göster"},
+        {"command": "temizle", "description": "Tüm öncelikli takip listesini sıfırla"},
+        {"command": "durum", "description": "Botun çalışma durumunu ve istatistiklerini göster"},
+        {"command": "yardim", "description": "Komut kullanım rehberini göster"},
+    ]
+    try:
+        await http_client.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/setMyCommands",
+            json={"commands": commands},
+            timeout=6.0,
+        )
+    except Exception:
+        pass
+
+
+async def handle_bot_command(
+    text: str,
+    reply_chat_id: int | str,
+    http_client: httpx.AsyncClient,
+    tg_client: TelegramClient,
+    source_channels: list,
+):
+    """Kullanıcının @WhiteWaker_bot üzerinden gönderdiği komutları işler ve yanıtlar."""
+    global WATCHLIST_KEYWORDS
+    raw = (text or "").strip()
+    if not raw.startswith("/"):
+        return
+
+    parts = raw.split(maxsplit=1)
+    cmd = parts[0].lower().split("@")[0]
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    reply_html = None
+
+    if cmd in ("/start", "/yardim", "/help"):
+        kw_str = ", ".join(f"<code>{html.escape(k)}</code>" for k in WATCHLIST_KEYWORDS) or "<i>Henüz kelime eklenmedi</i>"
+        reply_html = (
+            "🤖 <b>Haberci İndirim Botu - Komut Paneli</b>\n\n"
+            "Öncelikli takip listesine eklediğiniz kelimeler ürün başlığında geçtiğinde:\n"
+            "• Mesajın en üstüne <b>10 adet alev (🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥)</b> ve <b>🚨 ÖNCELİKLİ TAKİP</b> başlığı eklenir.\n"
+            "• Fiyat filtresine takılmadan her durumda kanalınıza gönderilir.\n\n"
+            "📌 <b>Komutlar:</b>\n"
+            "• <code>/ekle dyson</code> veya <code>/ekle iphone, lego, kahve makinesi</code>\n"
+            "• <code>/sil lego</code> — Listeden kelimeyi çıkarır\n"
+            "• <code>/liste</code> — Mevcut takip listesini gösterir\n"
+            "• <code>/temizle</code> — Tüm takip listesini sıfırlar\n"
+            "• <code>/durum</code> — Bot istatistiklerini gösterir\n\n"
+            f"🎯 <b>Aktif Takip Listesi ({len(WATCHLIST_KEYWORDS)}):</b> {kw_str}"
+        )
+
+    elif cmd in ("/ekle", "/add", "/takip"):
+        if not arg:
+            reply_html = "⚠️ Lütfen eklenecek kelimeyi yazın.\nÖrnek: <code>/ekle dyson</code> veya <code>/ekle airfryer, stanley, lego</code>"
+        else:
+            new_items = [x.strip().lower() for x in re.split(r"[,;\n]+", arg) if x.strip()]
+            added = []
+            for item in new_items:
+                if item not in WATCHLIST_KEYWORDS:
+                    WATCHLIST_KEYWORDS.append(item)
+                    added.append(item)
+            await persist_watchlist_to_telegram(tg_client)
+            kw_str = ", ".join(f"<code>{html.escape(k)}</code>" for k in WATCHLIST_KEYWORDS)
+            if added:
+                added_str = ", ".join(f"<b>{html.escape(a)}</b>" for a in added)
+                reply_html = (
+                    f"✅ {added_str} öncelikli takip listesine eklendi!\n"
+                    f"🔥 Bu kelimeleri içeren fırsatlar 10 alev ile vurgulanacak.\n\n"
+                    f"🎯 <b>Güncel Liste ({len(WATCHLIST_KEYWORDS)}):</b> {kw_str}"
+                )
+            else:
+                reply_html = f"ℹ️ Belirttiğiniz kelimeler zaten listede mevcut.\n🎯 <b>Güncel Liste:</b> {kw_str}"
+
+    elif cmd in ("/sil", "/cikar", "/del", "/remove"):
+        if not arg:
+            reply_html = "⚠️ Lütfen silinecek kelimeyi yazın.\nÖrnek: <code>/sil dyson</code>"
+        else:
+            to_remove = [x.strip().lower() for x in re.split(r"[,;\n]+", arg) if x.strip()]
+            removed = []
+            for r_item in to_remove:
+                norm_r = normalize_tr_text(r_item)
+                for existing in list(WATCHLIST_KEYWORDS):
+                    if existing == r_item or normalize_tr_text(existing) == norm_r:
+                        WATCHLIST_KEYWORDS.remove(existing)
+                        removed.append(existing)
+            await persist_watchlist_to_telegram(tg_client)
+            kw_str = ", ".join(f"<code>{html.escape(k)}</code>" for k in WATCHLIST_KEYWORDS) or "<i>Boş</i>"
+            if removed:
+                rem_str = ", ".join(f"<b>{html.escape(x)}</b>" for x in removed)
+                reply_html = f"🗑️ {rem_str} takip listesinden çıkarıldı.\n🎯 <b>Güncel Liste ({len(WATCHLIST_KEYWORDS)}):</b> {kw_str}"
+            else:
+                reply_html = f"⚠️ <code>{html.escape(arg)}</code> listede bulunamadı.\n🎯 <b>Güncel Liste:</b> {kw_str}"
+
+    elif cmd in ("/liste", "/list"):
+        if not WATCHLIST_KEYWORDS:
+            reply_html = "🎯 Öncelikli takip listeniz şu an boş.\nEklemek için: <code>/ekle ürün veya marka</code>"
+        else:
+            items_formatted = "\n".join(f"  {i+1}. 🔥 <code>{html.escape(k)}</code>" for i, k in enumerate(WATCHLIST_KEYWORDS))
+            reply_html = (
+                f"🎯 <b>Öncelikli Takip Listesi ({len(WATCHLIST_KEYWORDS)} kelime):</b>\n\n"
+                f"{items_formatted}\n\n"
+                "<i>Silmek için:</i> <code>/sil kelime</code>"
+            )
+
+    elif cmd in ("/temizle", "/clear"):
+        WATCHLIST_KEYWORDS.clear()
+        await persist_watchlist_to_telegram(tg_client)
+        reply_html = "🗑️ Öncelikli takip listesi tamamen temizlendi."
+
+    elif cmd in ("/durum", "/status"):
+        uptime_sec = int(time.time() - BOT_START_TIME)
+        hours, rem = divmod(uptime_sec, 3600)
+        mins, secs = divmod(rem, 60)
+        kw_str = ", ".join(f"<code>{html.escape(k)}</code>" for k in WATCHLIST_KEYWORDS) or "<i>Yok</i>"
+        ch_str = ", ".join(f"<code>{html.escape(str(c))}</code>" for c in source_channels)
+        reply_html = (
+            "🟢 <b>Bot Durumu: 7/24 Aktif</b>\n\n"
+            f"⏱️ <b>Çalışma Süresi:</b> {hours} sa {mins} dk {secs} sn\n"
+            f"📨 <b>Gönderilen Fırsat:</b> {TOTAL_SENT_COUNT} adet\n"
+            f"📡 <b>Dinlenen Kanallar:</b> {ch_str}\n"
+            f"🎯 <b>Öncelikli Kelimeler ({len(WATCHLIST_KEYWORDS)}):</b> {kw_str}"
+        )
+
+    if reply_html:
+        try:
+            await http_client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={
+                    "chat_id": reply_chat_id,
+                    "text": reply_html,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+                timeout=6.0,
+            )
+        except Exception as exc:
+            logger.warning("Komut yanıtı gönderilemedi: %s", exc)
+
+
+async def poll_bot_commands(
+    http_client: httpx.AsyncClient,
+    tg_client: TelegramClient,
+    owner_id: int,
+    target_channel_id: int | str,
+    source_channels: list,
+):
+    """@WhiteWaker_bot'a gelen /ekle, /sil, /liste, /durum komutlarını arka planda dinler."""
+    if not BOT_TOKEN:
+        return
+    await register_bot_commands_menu(http_client)
+    offset = 0
+    base_api = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+    # İlk açılışta eski bekleyen update'lerin son offset'ini al
+    try:
+        r = await http_client.get(f"{base_api}/getUpdates", params={"timeout": 0}, timeout=5.0)
+        if r.status_code == 200:
+            items = r.json().get("result") or []
+            if items:
+                offset = items[-1]["update_id"] + 1
+    except Exception:
+        pass
+
+    while True:
+        try:
+            r = await http_client.get(
+                f"{base_api}/getUpdates",
+                params={"offset": offset, "timeout": 15, "allowed_updates": json.dumps(["message", "channel_post"])},
+                timeout=22.0,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                for upd in data.get("result") or []:
+                    offset = upd["update_id"] + 1
+                    msg = upd.get("message") or upd.get("channel_post")
+                    if not msg:
+                        continue
+                    text = (msg.get("text") or "").strip()
+                    if not text.startswith("/"):
+                        continue
+                    chat_id = msg.get("chat", {}).get("id")
+                    sender_id = msg.get("from", {}).get("id")
+                    # Yalnızca bot sahibinden (Ömer) veya hedef kanaldan gelen komutları çalıştır
+                    if sender_id == owner_id or str(chat_id) == str(target_channel_id) or chat_id == owner_id:
+                        await handle_bot_command(text, chat_id, http_client, tg_client, source_channels)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            await asyncio.sleep(3)
 
 
 async def warmup_connections(http_client: httpx.AsyncClient, curl_session=None):
@@ -1485,11 +1792,13 @@ async def run_bot(auth_only: bool = False):
                 target_entity = await resolve_target_entity(client, TARGET_CHAT_RAW)
                 bot_api_chat_id = get_bot_api_chat_id(target_entity)
                 await ensure_bot_is_channel_admin(client, target_entity, http_client)
+                await sync_watchlist_from_telegram(client)
                 logger.info(
-                    "Dinlenen kanallar: %s -> Hedef Kanal: %s (Bot API Chat ID: %s)",
+                    "Dinlenen kanallar: %s -> Hedef Kanal: %s (Bot API Chat ID: %s) | Takip Listesi: %s",
                     source_channels,
                     TARGET_CHAT_RAW,
                     bot_api_chat_id,
+                    WATCHLIST_KEYWORDS,
                 )
 
                 @client.on(events.NewMessage(chats=source_channels))
@@ -1567,8 +1876,9 @@ async def run_bot(auth_only: bool = False):
                         res["is_40pct_below_avg"] = is_40pct_below_avg
                         res["avg_discount_pct"] = avg_discount_pct
                         res["is_coupon_announcement"] = is_coupon_announcement
+                        res["matched_watchlist"] = match_watchlist_keyword(res.get("title"), raw_txt)
 
-                        # Sadece En Düşük fiyata eşit veya altındaki fırsatları kanala gönder
+                        # Sadece En Düşük fiyata eşit veya altındaki fırsatları (veya öncelikli takip listesindekileri) kanala gönder
                         if not is_at_or_below_min_price(res):
                             ph = res.get("price_history") or {}
                             logger.info(
@@ -1622,6 +1932,8 @@ async def run_bot(auth_only: bool = False):
 
                         try:
                             await dispatch_notification()
+                            global TOTAL_SENT_COUNT
+                            TOTAL_SENT_COUNT += 1
                             logger.info(
                                 "Çözüldü ve hedef kanala gönderildi [%s ms]: %s",
                                 res.get("elapsed_ms"),
@@ -1631,12 +1943,17 @@ async def run_bot(auth_only: bool = False):
                             logger.warning("FloodWait: %d saniye bekleniyor...", e.seconds)
                             await asyncio.sleep(e.seconds)
                             await dispatch_notification()
+                            TOTAL_SENT_COUNT += 1
 
                 warmup_task = asyncio.create_task(warmup_connections(http_client, curl_session))
+                cmd_poll_task = asyncio.create_task(
+                    poll_bot_commands(http_client, client, me.id, bot_api_chat_id, source_channels)
+                )
                 try:
                     await client.run_until_disconnected()
                 finally:
                     warmup_task.cancel()
+                    cmd_poll_task.cancel()
 
             except (KeyboardInterrupt, SystemExit):
                 logger.info("Bot kullanıcı tarafından durduruldu.")
