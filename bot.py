@@ -730,20 +730,23 @@ async def send_via_bot_api(
         except Exception as exc:
             logger.warning("Bot API sendMessage hatası: %s", exc)
 
-    # Öncelikli takip ürünüyse kanalda otomatik sabitle (Pin)
+    # Öncelikli takip ürünüyse kanalda arka planda (0 ms gecikmeyle) otomatik sabitle (Pin)
     if sent_msg_id and pin_message:
-        try:
-            await http_client.post(
-                f"{base_api}/pinChatMessage",
-                json={
-                    "chat_id": chat_id,
-                    "message_id": sent_msg_id,
-                    "disable_notification": False,
-                },
-                timeout=5.0,
-            )
-        except Exception as exc:
-            logger.warning("Bot API pinChatMessage uyarısı: %s", exc)
+        async def _bg_pin():
+            try:
+                await http_client.post(
+                    f"{base_api}/pinChatMessage",
+                    json={
+                        "chat_id": chat_id,
+                        "message_id": sent_msg_id,
+                        "disable_notification": False,
+                    },
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                logger.warning("Bot API pinChatMessage uyarısı: %s", exc)
+
+        asyncio.create_task(_bg_pin())
 
     return sent_msg_id
 
@@ -1131,15 +1134,15 @@ async def find_onual_product_via_translate(
             if home_u and home_sc >= 60.0:
                 return home_u, home_f
 
-        ts = int(time.time() * 1000)
         # /index.php Cloudflare statik önbelleğini (cf-cache-status: HIT, 60sn gecikme) %100 bypass edip
-        # cf-cache-status: DYNAMIC olarak saniyesi saniyesine canlı anasayfayı (#kupon, #link_h, #coklu ile) döndürür!
+        # cf-cache-status: DYNAMIC olarak saniyesi saniyesine canlı anasayfayı (#kupon, #link_h, #coklu ile) döndürür.
+        # Sabit URL kullanıldığı için Google Translate 429 rate-limit tetiklemez!
         home_candidates = (
-            (f"https://onual-com.translate.goog/index.php?t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",)
+            ("https://onual-com.translate.goog/index.php?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",)
             if ZXRO_CLOUDFLARE_BLOCKED
             else (
-                f"https://onual.com/index.php?t={ts}",
-                f"https://onual-com.translate.goog/index.php?t={ts}&_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
+                "https://onual.com/index.php",
+                "https://onual-com.translate.goog/index.php?_x_tr_sl=en&_x_tr_tl=tr&_x_tr_hl=tr",
             )
         )
         for home_url in home_candidates:
@@ -1996,10 +1999,13 @@ async def run_bot(auth_only: bool = False):
                             # 2) Aynı anda kullanıcının @WhiteWaker_bot özel sohbetine (DM) de alarm olarak gönder!
                             if is_priority:
                                 if sent_msg_id:
-                                    try:
-                                        await client.pin_message(target_entity, sent_msg_id, notify=True)
-                                    except Exception:
-                                        pass
+                                    async def _bg_user_pin(mid: int):
+                                        try:
+                                            await client.pin_message(target_entity, mid, notify=True)
+                                        except Exception:
+                                            pass
+
+                                    asyncio.create_task(_bg_user_pin(sent_msg_id))
                                 if str(me.id) != str(bot_api_chat_id):
                                     asyncio.create_task(
                                         send_via_bot_api(
