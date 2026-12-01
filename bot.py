@@ -129,6 +129,7 @@ async def sync_watchlist_from_telegram(client: TelegramClient):
                                 if s and s not in merged:
                                     merged.append(s)
                     WATCHLIST_KEYWORDS = merged
+                    await persist_watchlist_to_telegram(client)
                 save_local_watchlist()
                 logger.info("Takip listesi Telegram bulut yedeğinden yüklendi: %s", WATCHLIST_KEYWORDS)
                 break
@@ -403,16 +404,46 @@ def parse_channels(raw: str) -> list[str | int]:
     return channels
 
 
+KNOWN_INVITE_CHANNEL_IDS = {
+    "f96qgXNcT203OTFk": 5914827045,
+}
+
+
 async def resolve_target_entity(client: TelegramClient, raw_target: str):
-    """Hedef kanalı (normal kullanıcı adı, ID veya https://t.me/+... gizli davet linki) çözer."""
+    """Hedef kanalı çözer. Önce mevcut diyalogları kontrol ederek CheckChatInviteRequest FloodWait engelini %100 önler."""
     s = raw_target.strip()
     if s.lstrip("-").isdigit():
-        return int(s)
+        target_num = int(s)
+        try:
+            for d in await client.get_dialogs(limit=200):
+                if d.id == target_num or getattr(d.entity, "id", None) == abs(target_num):
+                    return d.entity
+        except Exception:
+            pass
+        return target_num
 
     # Gizli kanal davet linki kontrolü: https://t.me/+XXXX veya https://t.me/joinchat/XXXX
     m_invite = re.search(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", s)
     if m_invite:
         invite_hash = m_invite.group(1)
+        known_id = KNOWN_INVITE_CHANNEL_IDS.get(invite_hash)
+
+        # 1. Önce kullanıcının üye olduğu kanalları (get_dialogs) tara -> CheckChatInviteRequest kotası harcamaz!
+        try:
+            dialogs = await client.get_dialogs(limit=200)
+            if known_id:
+                for d in dialogs:
+                    if getattr(d.entity, "id", None) == known_id or d.id == int(f"-100{known_id}"):
+                        logger.info(
+                            "Gizli hedef kanal diyalog listesinden anında çözüldü: %s (ID: %s)",
+                            getattr(d.entity, "title", ""),
+                            known_id,
+                        )
+                        return d.entity
+        except Exception as exc:
+            logger.warning("get_dialogs kontrol uyarısı: %s", exc)
+
+        # 2. Diyaloglarda bulunamadıysa CheckChatInviteRequest dene; FloodWait varsa bilinen kanal ID'sine düş
         try:
             invite_info = await client(CheckChatInviteRequest(hash=invite_hash))
             chat = getattr(invite_info, "chat", None)
@@ -420,7 +451,12 @@ async def resolve_target_entity(client: TelegramClient, raw_target: str):
                 logger.info("Gizli hedef kanal çözüldü: %s (ID: %s)", getattr(chat, "title", ""), chat.id)
                 return chat
         except Exception as exc:
-            logger.warning("CheckChatInviteRequest uyarısı (%s), get_entity deneniyor...", exc)
+            logger.warning("CheckChatInviteRequest uyarısı (%s)", exc)
+            if known_id:
+                fallback_bot_chat_id = int(f"-100{known_id}")
+                logger.info("FloodWait nedeniyle bilinen hedef kanal ID kullanılıyor: %s", fallback_bot_chat_id)
+                return fallback_bot_chat_id
+            raise
 
     return await client.get_entity(s)
 
@@ -439,16 +475,38 @@ def get_bot_api_chat_id(target_entity) -> str | int:
     return ent_id
 
 
-async def ensure_bot_is_channel_admin(client: TelegramClient, target_entity, http_client: httpx.AsyncClient):
-    """@BotFather botunu hedef kanala otomatik olarak mesaj gönderme yetkili yönetici (Admin) ekler."""
-    if not BOT_TOKEN or isinstance(target_entity, (int, str)):
+async def ensure_bot_is_channel_admin(
+    client: TelegramClient,
+    target_entity,
+    http_client: httpx.AsyncClient,
+    bot_api_chat_id: str | int | None = None,
+):
+    """@BotFather botunu hedef kanala yönetici ekler (zaten yöneticiyse gereksiz Telethon isteği atmaz)."""
+    if not BOT_TOKEN:
         return
     try:
         r = await http_client.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getMe")
         data = r.json()
         if not data.get("ok"):
             return
+        bot_id = data["result"]["id"]
         bot_username = data["result"]["username"]
+
+        # Önce Bot API üzerinden zaten yönetici mi kontrol et (0 FloodWait riski)
+        check_chat_id = bot_api_chat_id or get_bot_api_chat_id(target_entity)
+        if check_chat_id:
+            chk = await http_client.get(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/getChatMember",
+                params={"chat_id": check_chat_id, "user_id": bot_id},
+            )
+            if chk.status_code == 200 and chk.json().get("ok"):
+                member = chk.json().get("result") or {}
+                if member.get("status") == "administrator" and member.get("can_post_messages") and member.get("can_pin_messages"):
+                    logger.info("@%s hedef kanalda zaten tam yetkili yönetici.", bot_username)
+                    return
+
+        if isinstance(target_entity, (int, str)):
+            return
         bot_entity = await client.get_entity(bot_username)
         rights = ChatAdminRights(
             post_messages=True,
@@ -1635,9 +1693,20 @@ async def register_bot_commands_menu(http_client: httpx.AsyncClient):
         {"command": "yardim", "description": "Komut kullanım rehberini göster"},
     ]
     try:
+        # Önceki sürümden kalan all_private_chats kapsamını temizle ki eski menü açıklamaları takılı kalmasın
+        await http_client.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMyCommands",
+            json={"scope": {"type": "all_private_chats"}},
+            timeout=6.0,
+        )
         await http_client.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/setMyCommands",
             json={"commands": commands},
+            timeout=6.0,
+        )
+        await http_client.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/setMyCommands",
+            json={"commands": commands, "scope": {"type": "all_chat_administrators"}},
             timeout=6.0,
         )
     except Exception:
@@ -1781,13 +1850,24 @@ async def poll_bot_commands(
     offset = 0
     base_api = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-    # İlk açılışta eski bekleyen update'lerin son offset'ini al
+    # Webhook kalmışsa temizle ki getUpdates sorunsuz çalışsın
+    try:
+        await http_client.get(f"{base_api}/deleteWebhook", timeout=5.0)
+    except Exception:
+        pass
+
+    # İlk açılışta yalnızca 2 dakikadan daha eski bekleyen update'leri atla (son 2 dk içinde yazılan komutları kaçırma!)
     try:
         r = await http_client.get(f"{base_api}/getUpdates", params={"timeout": 0}, timeout=5.0)
         if r.status_code == 200:
             items = r.json().get("result") or []
-            if items:
-                offset = items[-1]["update_id"] + 1
+            now_ts = time.time()
+            for upd in items:
+                msg = upd.get("message") or upd.get("channel_post") or {}
+                if msg.get("date", 0) < now_ts - 120:
+                    offset = upd["update_id"] + 1
+                else:
+                    break
     except Exception:
         pass
 
@@ -1813,6 +1893,9 @@ async def poll_bot_commands(
                     # Yalnızca bot sahibinden (Ömer) veya hedef kanaldan gelen komutları çalıştır
                     if sender_id == owner_id or str(chat_id) == str(target_channel_id) or chat_id == owner_id:
                         await handle_bot_command(text, chat_id, http_client, tg_client, source_channels)
+            else:
+                # Render deploy geçişinde 409 Conflict oluşursa eski container kapanana kadar 3 sn bekle
+                await asyncio.sleep(3)
         except asyncio.CancelledError:
             break
         except Exception:
@@ -1888,7 +1971,7 @@ async def run_bot(auth_only: bool = False):
 
                 target_entity = await resolve_target_entity(client, TARGET_CHAT_RAW)
                 bot_api_chat_id = get_bot_api_chat_id(target_entity)
-                await ensure_bot_is_channel_admin(client, target_entity, http_client)
+                await ensure_bot_is_channel_admin(client, target_entity, http_client, bot_api_chat_id)
                 await sync_watchlist_from_telegram(client)
                 logger.info(
                     "Dinlenen kanallar: %s -> Hedef Kanal: %s (Bot API Chat ID: %s) | Takip Listesi: %s",
