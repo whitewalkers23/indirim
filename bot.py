@@ -670,54 +670,6 @@ def format_notification_html(res: dict) -> str:
     return "\n".join(lines)
 
 
-def get_store_display_name(store_url: str | None) -> str:
-    """Mağaza URL'sinden buton üzerinde gösterilecek temiz mağaza adını döndürür."""
-    if not store_url:
-        return "Mağaza"
-    host = urlparse(store_url).netloc.lower()
-    store_map = (
-        ("amazon", "Amazon"),
-        ("hepsiburada", "Hepsiburada"),
-        ("hb.biz", "Hepsiburada"),
-        ("trendyol", "Trendyol"),
-        ("ty.gl", "Trendyol"),
-        ("n11", "n11"),
-        ("teknosa", "Teknosa"),
-        ("boyner", "Boyner"),
-        ("mediamarkt", "MediaMarkt"),
-        ("pazarama", "Pazarama"),
-        ("migros", "Migros"),
-        ("karaca", "Karaca"),
-    )
-    for key, label in store_map:
-        if key in host:
-            return label
-    return "Mağaza"
-
-
-def build_inline_reply_markup(res: dict) -> dict | None:
-    """Mesajın altında tek tıkla mağaza uygulamasını açan geniş Inline URL butonunu oluşturur."""
-    store_url = res.get("store_url")
-    if not store_url or not store_url.startswith("http"):
-        return None
-
-    store_name = get_store_display_name(store_url)
-    label_parts = [f"🛍️ {store_name}'da Aç"]
-
-    if res.get("fiyat"):
-        price_str = str(res["fiyat"]).strip()
-        if not price_str.upper().endswith("TL"):
-            price_str = f"{price_str} TL"
-        disc_pct = compute_discount_pct(res)
-        if disc_pct:
-            label_parts.append(f"{price_str} (%{disc_pct} İndirim)")
-        else:
-            label_parts.append(price_str)
-
-    btn_text = "  •  ".join(label_parts)
-    return {"inline_keyboard": [[{"text": btn_text, "url": store_url}]]}
-
-
 async def send_via_bot_api(
     http_client: httpx.AsyncClient,
     chat_id: str | int,
@@ -726,12 +678,11 @@ async def send_via_bot_api(
     pre_downloaded_photo: bytes | None = None,
     pin_message: bool = False,
 ) -> int | None:
-    """Bildirim düşmesi için mesajı, fotoğrafı ve mağaza butonunu @WhiteWaker_bot üzerinden gönderir; message_id döner."""
+    """Bildirim düşmesi için mesajı ve fotoğrafı @WhiteWaker_bot üzerinden gönderir; message_id döner."""
     if not BOT_TOKEN:
         return None
 
     caption_html = format_notification_html(res)
-    reply_markup = build_inline_reply_markup(res)
     base_api = f"https://api.telegram.org/bot{BOT_TOKEN}"
     sent_msg_id: int | None = None
 
@@ -745,8 +696,6 @@ async def send_via_bot_api(
                     "caption": caption_html,
                     "parse_mode": "HTML",
                 }
-                if reply_markup:
-                    form_data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
                 r = await http_client.post(
                     f"{base_api}/sendPhoto",
                     data=form_data,
@@ -769,8 +718,6 @@ async def send_via_bot_api(
                     "caption": caption_html,
                     "parse_mode": "HTML",
                 }
-                if reply_markup:
-                    payload["reply_markup"] = reply_markup
                 r = await http_client.post(
                     f"{base_api}/sendPhoto",
                     json=payload,
@@ -790,8 +737,6 @@ async def send_via_bot_api(
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             }
-            if reply_markup:
-                payload["reply_markup"] = reply_markup
             r = await http_client.post(
                 f"{base_api}/sendMessage",
                 json=payload,
